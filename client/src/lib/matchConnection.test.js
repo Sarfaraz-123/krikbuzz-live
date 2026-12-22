@@ -1,0 +1,320 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { createMatchConnection } from './matchConnection.js'
+
+class FakeSocket {
+  static instances = []
+
+  constructor(url) {
+    this.url = url
+    this.readyState = 0
+    this.listeners = new Map()
+    this.closeDetails = null
+    FakeSocket.instances.push(this)
+  }
+
+  addEventListener(type, listener) {
+    const listeners = this.listeners.get(type) ?? new Set()
+    listeners.add(listener)
+    this.listeners.set(type, listeners)
+  }
+
+  removeEventListener(type, listener) {
+    this.listeners.get(type)?.delete(listener)
+  }
+
+  emit(type, event = {}) {
+    for (const listener of [...(this.listeners.get(type) ?? [])]) listener(event)
+  }
+
+  open() {
+    this.readyState = 1
+    this.emit('open')
+  }
+
+  message(frame) {
+    this.emit('message', { data: typeof frame === 'string' ? frame : JSON.stringify(frame) })
+  }
+
+  close(code = 1000, reason = '') {
+    if (this.readyState >= 2) return
+    this.readyState = 2
+    this.closeDetails = { code, reason }
+    this.readyState = 3
+    this.emit('close', this.closeDetails)
+  }
+}
+
+function createTimers(random = () => 0.5) {
+  let now = 0
+  let nextId = 1
+  const tasks = new Map()
+  const delays = []
+  return {
+    random,
+    tasks,
+    delays,
+    setTimeout(callback, delay) {
+      const id = nextId++
+      delays.push(delay)
+      tasks.set(id, { at: now + delay, callback })
+      return id
+    },
+    clearTimeout(id) { tasks.delete(id) },
+    advance(ms) {
+      const end = now + ms
+      while (true) {
+        const next = [...tasks.entries()].sort((a, b) => a[1].at - b[1].at)[0]
+        if (!next || next[1].at > end) break
+        now = next[1].at
+        tasks.delete(next[0])
+        next[1].callback()
+      }
+      now = end
+    },
+  }
+}
+
+function flushMessages() {
+  return Promise.resolve().then(() => Promise.resolve()).then(() => Promise.resolve()).then(() => Promise.resolve())
+}
+
+function subscribed(matchId, since, headSeq = since) {
+  return { type: 'subscribed', matchId, since, headSeq, replay: 'in_progress' }
+}
+
+function ball(matchId, seq, cycle = 1, innings = 1) {
+  return { type: 'ball', matchId, seq, cycle, innings, over: 1, ball: seq, runs: 1, isLegal: true, isWicket: false }
+}
+
+function connection(options = {}) {
+  const timers = options.timers ?? createTimers()
+  const value = createMatchConnection({
+    matchId: options.matchId ?? 'demo',
+    since: options.since ?? 0,
+    urlFactory: (matchId, since) => `ws://localhost:3000/ws?matchId=${matchId}&since=${since}`,
+    WebSocketImpl: FakeSocket,
+    timers,
+    onBall: options.onBall,
+    onError: options.onError,
+    onStateChange: options.onStateChange,
+    baseDelayMs: options.baseDelayMs,
+    maxRetries: options.maxRetries,
+  })
+  value.start()
+  const socket = FakeSocket.instances.at(-1)
+  socket.open()
+  return { value, socket, timers }
+}
+
+beforeEach(() => { FakeSocket.instances = [] })
+
+describe('sequence-aware browser match connection', () => {
+  it('uses the requested match cursor and moves through connecting, synchronizing, and connected', async () => {
+    const states = []
+    const { value, socket } = connection({ since: 12, onStateChange: (state) => states.push(state.state) })
+    expect(socket.url).toBe('ws://localhost:3000/ws?matchId=demo&since=12')
+    expect(value.snapshot()).toMatchObject({ matchId: 'demo', cursor: 12, state: 'connecting' })
+
+    socket.message(subscribed('demo', 12, 14))
+    await flushMessages()
+    expect(value.snapshot().state).toBe('synchronizing')
+    socket.message(ball('demo', 13))
+    socket.message(ball('demo', 14))
+    socket.message({ type: 'sync_complete', matchId: 'demo', lastSeq: 14 })
+    await flushMessages()
+
+    expect(value.snapshot()).toMatchObject({ cursor: 14, state: 'connected' })
+    expect(states).toEqual(['connecting', 'synchronizing', 'connected'])
+  })
+
+  it('tracks a match-wide cursor through innings and simulator-cycle transitions', async () => {
+    const applied = []
+    const { value, socket } = connection({ since: 8, onBall: (event) => applied.push([event.seq, event.cycle, event.innings]) })
+    socket.message(subscribed('demo', 8, 10))
+    socket.message(ball('demo', 9, 1, 2))
+    socket.message(ball('demo', 10, 2, 1))
+    socket.message({ type: 'sync_complete', matchId: 'demo', lastSeq: 10 })
+    await flushMessages()
+
+    expect(applied).toEqual([[9, 1, 2], [10, 2, 1]])
+    expect(value.snapshot().cursor).toBe(10)
+  })
+
+  it('suppresses duplicate and stale delivery events', async () => {
+    const applied = []
+    const { value, socket } = connection({ since: 4, onBall: (event) => applied.push(event.seq) })
+    socket.message(subscribed('demo', 4, 5))
+    socket.message(ball('demo', 5))
+    socket.message(ball('demo', 5))
+    socket.message(ball('demo', 3))
+    await flushMessages()
+
+    expect(applied).toEqual([5])
+    expect(value.snapshot().cursor).toBe(5)
+  })
+
+  it('reconnects on a gap from the unchanged cursor with bounded jittered backoff', async () => {
+    const { value, socket, timers } = connection({ since: 5, baseDelayMs: 500 })
+    socket.message(subscribed('demo', 5, 5))
+    await flushMessages()
+    socket.message(ball('demo', 7))
+    await flushMessages()
+
+    expect(socket.closeDetails).toMatchObject({ code: 4001, reason: 'sequence_gap' })
+    expect(value.snapshot()).toMatchObject({ cursor: 5, state: 'reconnecting' })
+    timers.advance(249)
+    expect(FakeSocket.instances).toHaveLength(1)
+    timers.advance(1)
+    expect(FakeSocket.instances).toHaveLength(2)
+    expect(FakeSocket.instances[1].url).toContain('since=5')
+  })
+
+  it('does not advance the cursor when applying a ball fails', async () => {
+    const applyError = new Error('state update failed')
+    const { value, socket, timers } = connection({ since: 2, onBall: () => { throw applyError } })
+    socket.message(subscribed('demo', 2, 3))
+    socket.message(ball('demo', 3))
+    await flushMessages()
+
+    expect(value.snapshot().cursor).toBe(2)
+    expect(value.snapshot().state).toBe('reconnecting')
+    expect(timers.tasks.size).toBe(1)
+  })
+
+  it('does not silently advance to sync_complete.lastSeq when replay balls are missing', async () => {
+    const { value, socket, timers } = connection({ since: 5, onError: vi.fn() })
+    socket.message(subscribed('demo', 5, 8))
+    socket.message({ type: 'sync_complete', matchId: 'demo', lastSeq: 8 })
+    await flushMessages()
+
+    expect(value.snapshot().cursor).toBe(5)
+    expect(value.snapshot().state).toBe('reconnecting')
+    expect(timers.tasks.size).toBe(1)
+  })
+
+  it('stops retrying permanent server errors and allows an explicit cursor reset', async () => {
+    const { value, socket, timers } = connection({ since: 9 })
+    socket.message({ type: 'error', code: 'invalid_cursor', message: 'Invalid cursor' })
+    await flushMessages()
+
+    expect(value.snapshot()).toMatchObject({ cursor: 9, state: 'disconnected' })
+    expect(timers.tasks.size).toBe(0)
+    expect(value.resetCursor(0).cursor).toBe(0)
+    value.start()
+    expect(FakeSocket.instances.at(-1).url).toContain('since=0')
+  })
+
+  it('bounds repeated transient retries and clears a pending reconnect on stop', () => {
+    const { value, socket, timers } = connection({ maxRetries: 1, baseDelayMs: 500 })
+    socket.close(1006, 'network lost')
+    expect(value.snapshot().state).toBe('reconnecting')
+    expect(timers.tasks.size).toBe(1)
+    value.stop()
+    expect(value.snapshot().state).toBe('disconnected')
+    expect(timers.tasks.size).toBe(0)
+  })
+
+  it('caps exponential delay and stops after the configured retry count', () => {
+    const { value, timers } = connection({ baseDelayMs: 20_000, maxRetries: 3 })
+    for (let index = 0; index < 3; index += 1) {
+      FakeSocket.instances.at(-1).close(1006, 'network lost')
+      timers.advance(timers.delays.at(-1))
+    }
+    FakeSocket.instances.at(-1).close(1006, 'network lost')
+
+    expect(timers.delays).toEqual([10_000, 15_000, 15_000])
+    expect(value.snapshot().state).toBe('disconnected')
+    expect(timers.tasks.size).toBe(0)
+  })
+
+  it('isolates cursors for different matches', async () => {
+    const first = connection({ matchId: 'demo', since: 2 })
+    const second = connection({ matchId: 'demo-classic', since: 10 })
+    first.socket.message(subscribed('demo', 2, 3))
+    first.socket.message(ball('demo', 3))
+    await flushMessages()
+
+    expect(first.value.snapshot().cursor).toBe(3)
+    expect(second.value.snapshot().cursor).toBe(10)
+    expect(second.socket.url).toContain('matchId=demo-classic&since=10')
+    first.value.stop()
+    second.value.stop()
+  })
+
+  it('waits for an asynchronous consumer before updating the cursor', async () => {
+    let resolveApply
+    const applied = new Promise((resolve) => { resolveApply = resolve })
+    const { value, socket } = connection({ since: 0, onBall: () => applied })
+    socket.message(subscribed('demo', 0, 1))
+    socket.message(ball('demo', 1))
+    await flushMessages()
+    expect(value.snapshot().cursor).toBe(0)
+
+    resolveApply()
+    await flushMessages()
+    expect(value.snapshot().cursor).toBe(1)
+  })
+
+  it('preserves an applied async ball across reconnect and ignores its replay duplicate', async () => {
+    let resolveApply
+    const apply = new Promise((resolve) => { resolveApply = resolve })
+    const applied = []
+    const { value, socket, timers } = connection({ onBall: (event) => { applied.push(event.seq); return apply } })
+    socket.message(subscribed('demo', 0, 1))
+    socket.message(ball('demo', 1))
+    await flushMessages()
+    expect(value.snapshot().cursor).toBe(0)
+
+    socket.close(1006, 'network lost')
+    timers.advance(timers.delays.at(-1))
+    const reconnect = FakeSocket.instances.at(-1)
+    reconnect.open()
+    reconnect.message(subscribed('demo', 0, 1))
+    reconnect.message(ball('demo', 1))
+    reconnect.message({ type: 'sync_complete', matchId: 'demo', lastSeq: 1 })
+    resolveApply()
+    await value.messageQueue
+
+    expect(applied).toEqual([1])
+    expect(value.snapshot()).toMatchObject({ cursor: 1, state: 'connected' })
+  })
+
+  it('ignores an async completion from an intentionally stopped lifecycle', async () => {
+    let resolveApply
+    const apply = new Promise((resolve) => { resolveApply = resolve })
+    const { value, socket } = connection({ onBall: () => apply })
+    socket.message(subscribed('demo', 0, 1))
+    socket.message(ball('demo', 1))
+    await flushMessages()
+    value.stop()
+    resolveApply()
+    await value.messageQueue
+    expect(value.snapshot()).toMatchObject({ cursor: 0, state: 'disconnected' })
+  })
+
+  it('ignores callbacks after the connection is stopped and removes its handlers', async () => {
+    const { value, socket } = connection()
+    value.stop()
+    socket.message(ball('demo', 1))
+    await flushMessages()
+    expect(value.snapshot().cursor).toBe(0)
+    expect(socket.listeners.get('message')?.size ?? 0).toBe(0)
+  })
+
+  it('ignores late frames from a previous socket after reconnecting', async () => {
+    const { value, socket: staleSocket, timers } = connection({ since: 3 })
+    staleSocket.close(1006, 'network lost')
+    timers.advance(timers.delays.at(-1))
+    const nextSocket = FakeSocket.instances.at(-1)
+    staleSocket.message(ball('demo', 4))
+    await flushMessages()
+    expect(value.snapshot().cursor).toBe(3)
+
+    nextSocket.open()
+    nextSocket.message(subscribed('demo', 3, 4))
+    nextSocket.message(ball('demo', 4))
+    await flushMessages()
+    expect(value.snapshot().cursor).toBe(4)
+  })
+})
+

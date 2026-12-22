@@ -1,16 +1,23 @@
-# React + Vite
+# Krikbuzz Live client
 
-This template provides a minimal setup to get React working in Vite with HMR and some Oxlint rules.
+This Vite app is the fixture-backed Phase 2.4 match-centre preview. It has `/matches` and `/matches/:id` routes with responsive scoreboards, scorecards, and a deterministic delivery feed. It does not call the backend or open a WebSocket connection; Phase 2.5 will connect the UI.
 
-Currently, two official plugins are available:
+From the repository root:
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+```bash
+(cd client && npm ci)
+(cd server && npm ci)
+(cd client && npm run dev)
+```
 
-## React Compiler
+Open the local URL printed by Vite. The match list and `demo-classic` completed example are fixture data. The fixtures mirror the existing Express match, scorecard, and WebSocket event response shapes.
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+Run the frontend checks from the repository root:
 
-## Expanding the Oxlint configuration
+```bash
+(cd client && npm run test)
+(cd client && npm run lint)
+(cd client && npm run build)
+```
 
-If you are developing a production application, we recommend using TypeScript with type-aware lint rules enabled. Check out the [TS template](https://github.com/vitejs/vite/tree/main/packages/create-vite/template-react-ts) for information on how to integrate TypeScript and Oxlint's TypeScript related rules in your project.
+Client tests reuse the Vitest version installed by the server package. `src/lib/matchConnection.js` is tested independently with an injected WebSocket transport; the page does not instantiate it yet. See the root [README](../README.md) for backend setup, API contracts, architecture, and Phase 2.5 integration notes.

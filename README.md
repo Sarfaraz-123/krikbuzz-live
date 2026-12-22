@@ -1,6 +1,6 @@
 # Krikbuzz Live
 
-Krikbuzz Live is a live cricket match centre project for **India AI Open 2026, Round 2**. This repository currently contains the backend foundation, a seeded demo match, and an unconnected React starter page.
+Krikbuzz Live is a cricket match centre project for **India AI Open 2026, Round 2**. The repository contains a Node.js backend and a fixture-backed React match-centre preview. The frontend is not connected to the backend yet; that work is Phase 2.5.
 
 ## Project overview and objective
 
@@ -20,16 +20,18 @@ The hackathon brief asks for a mobile-first cricket experience that fans can kee
 
 | Status | What is present |
 | --- | --- |
-| Implemented | Express health, authentication, match list/detail, scorecard, and ball-history routes; same-server WebSocket live delivery and ordered sequence replay; server-side fan/admin roles; a persistent sequenced demo simulator; Prisma schema, initial migration, and idempotent seed. |
-| Verified | Earlier user-reported checks cover Supabase initialization and Phase 2.1 match reads. Phase 2.3 replay has automated tests only; manual end-to-end verification is pending. All 62 automated tests pass. A controlled loopback test measured bus-to-client latency; it does not measure database or production network latency. |
-| Present but not connected | The client remains the Vite starter screen. `@google/genai` is declared but unused; there is no Gemini integration. |
-| Not yet verified | Long-running simulator uptime, production deployment, multi-instance delivery, real-network one-second delivery, and the hackathon’s 50-client load target. |
+| Implemented | Backend health, auth, match reads and scorecards; same-server WebSocket broadcasting and ordered replay; simulator; responsive match listing and details pages, scoreboard, scorecard, deterministic delivery feed, fixture data, and reusable sequence-aware WebSocket client utility. |
+| Verified | Earlier user-reported checks cover Supabase initialization and Phase 2.1 match reads. Phase 2.3 end-to-end replay against Supabase is pending. Current backend and frontend automated suites pass; frontend lint and production build pass. The local latency check is a controlled loopback test, not a database or production network measurement. |
+| Fixture-only | The React pages use contract-shaped examples, including one completed example. They do not fetch backend data or open a live socket. The reusable WebSocket utility is tested with controlled transports. |
+| Not yet verified | Full manual end-to-end frontend/backend behavior, long-running simulator uptime, production deployment, multi-instance delivery, real-network one-second delivery, and the hackathon’s 50-client load target. |
 
 ## Implemented features
 
 - `GET /api/health` returns exactly `{"status":"ok"}`.
 - Public match read APIs return persisted match summaries, current-cycle innings and scoreboard state, batting and bowling figures calculated from persisted deliveries, and sequence-ordered ball history for a `since` cursor.
 - WebSocket clients subscribe with `/ws?matchId=<id>&since=<seq>`. The server replays persisted deliveries after that cursor, then sends live deliveries to that match’s subscribers.
+- The React preview has `/matches` and `/matches/:id` routes, responsive match cards, scoreboard and chase metrics, both-innings scorecards, and a deterministic recent-delivery feed. All displayed match data is fixture data.
+- The reusable browser WebSocket client validates acknowledgements and ball sequences, applies bounded jittered reconnects, and keeps a match-wide cursor. The preview does not instantiate it.
 - Signup creates fan accounts with Argon2id password hashes. Login issues JWT bearer tokens. Signup input cannot assign an admin role.
 - The seed creates or updates an admin account, India and Australia, 22 players, and the `demo` match with its initial innings state.
 - The server connects to PostgreSQL through Prisma and starts the in-process `demo` simulator during startup. Each simulator tick stores a ball and updates the innings and match state in a transaction. Delivery sequence numbers increase from the match’s stored `lastSeq`.
@@ -45,8 +47,10 @@ The hackathon brief asks for a mobile-first cricket experience that fans can kee
 | Prisma 7 and `@prisma/adapter-pg` | Defines the PostgreSQL schema, runs migrations, and connects backend queries through the `pg` driver adapter. |
 | Supabase PostgreSQL | Hosted PostgreSQL database only. App authentication remains JWT-based; Supabase Auth and Supabase Realtime are not used. |
 | `argon2`, `jsonwebtoken`, and Zod | Hash passwords, sign and verify bearer tokens, and validate auth request bodies. |
-| React, Vite, and Tailwind CSS | Client scaffold and build tooling. The current page is still the Vite starter and does not call the API. |
-| Vitest and Supertest | Backend unit and HTTP contract tests. |
+| React, Vite, React Router, and Tailwind CSS | Responsive match listing/details pages and local client build. The UI currently renders fixtures and does not call the API. |
+| Lucide React | Consistent interface icons. |
+| Supertest | Backend HTTP contract tests. |
+| Vitest | Frontend component/utility and backend tests. The client test command reuses the Vitest installation in `server/` to avoid a second copy. |
 | Oxlint | Client lint command. There is no backend lint script. |
 | `ws` | WebSocket delivery transport attached to the existing HTTP server. |
 | `@google/genai` | Present in server dependencies but not used by current source code. |
@@ -55,7 +59,9 @@ The hackathon brief asks for a mobile-first cricket experience that fans can kee
 
 ```mermaid
 flowchart LR
-  Browser["React + Vite starter page<br/>not connected to the API"]
+  Browser["React + Vite match-centre preview<br/>fixture data only"]
+  Fixtures["Contract-shaped client fixtures"]
+  ClientSocket["Reusable browser WebSocket utility<br/>not instantiated by UI"]
 
   subgraph Backend["Node.js backend"]
     HTTP["Existing Node HTTP server<br/>one port"]
@@ -79,10 +85,20 @@ flowchart LR
 
   Database[(Supabase PostgreSQL)]
   Prisma --> Database
-  Browser -. "planned API integration" .-> API
+  Fixtures --> Browser
+  ClientSocket -. "Phase 2.5 integration" .-> Hub
+  Browser -. "Phase 2.5 integration" .-> API
 ```
 
 The simulator publishes to `ballBus` only after its Prisma transaction resolves. The WebSocket hub registers a client for buffering before it reads a repeatable-read `lastSeq` high-water mark, then pages through persisted balls up to that mark. Live events received during replay are buffered, deduplicated against history, drained in sequence order, and followed by `sync_complete`. Match read requests also use repeatable-read transactions.
+
+### Frontend preview and integration boundary
+
+The client has two routes: `/matches` lists the fixture examples, and `/matches/:id` shows a match detail page. `MatchCard`, `Scoreboard`, `Scorecard`, `DeliveryFeed`, and reusable status panels are presentation components. `src/data/fixtures.js` mirrors the match, scorecard, and ball-event response shapes; the completed `demo-classic` example is fixture-only and is not a seeded database match.
+
+`src/lib/matchConnection.js` is an independent browser WebSocket utility. The UI does not instantiate it or call any backend API in this phase. The delivery feed renders at most the newest 50 entries. Required run rate uses legal balls and the current simulator’s 120-ball innings limit; that limit is not a field in the match API response. The scorecard API reports dismissal counts but no dismissal types or definitive did-not-bat flag, so the UI does not invent either.
+
+Phase 2.5 should fetch match detail and scorecard snapshots, keep their `lastSeq` values separately, and connect from the lower sequence so replay covers the older snapshot. For each incoming ball, only apply it to a view whose applied sequence is lower; skip state updates for sequences already included in that view’s snapshot while still advancing the connection’s contiguous cursor. Refresh the scorecard after synchronization and on innings/cycle changes. Discard any REST response whose `lastSeq` is older than that view’s applied sequence. Keep the match-wide WebSocket cursor through innings and cycle transitions.
 
 ## Project structure
 
@@ -110,7 +126,26 @@ The simulator publishes to `ballBus` only after its Prisma transaction resolves.
 │       │   ├── react.svg
 │       │   └── vite.svg
 │       ├── index.css
-│       └── main.jsx
+│       ├── main.jsx
+│       ├── components/
+│       │   ├── AppHeader.jsx
+│       │   ├── DeliveryFeed.jsx
+│       │   ├── MatchCard.jsx
+│       │   ├── Scoreboard.jsx
+│       │   ├── ScorecardTables.jsx
+│       │   ├── StatusIndicator.jsx
+│       │   └── matchCentre.test.jsx
+│       ├── data/
+│       │   └── fixtures.js
+│       ├── lib/
+│       │   ├── cricket.js
+│       │   ├── cricket.test.js
+│       │   ├── matchConnection.js
+│       │   └── matchConnection.test.js
+│       └── pages/
+│           ├── MatchDetailPage.jsx
+│           ├── MatchesPage.jsx
+│           └── NotFoundPage.jsx
 └── server/
     ├── .gitignore
     ├── package.json
@@ -300,17 +335,22 @@ The subscription boundary closes the setup race: events committed before the hig
 
 Invalid connection parameters are rejected before upgrade with HTTP `400`; an unknown match gets `404`; a database lookup failure gets `503`. A cursor ahead of `lastSeq` gets `400`. Replay database failures return a generic `replay_failed` frame and close with code `1011`. The per-client live-during-replay buffer is bounded to 256 KiB or 1,000 events; overflow closes with code `1013` so the client can retry from its last processed cursor. Replay queries use bounded 100-row pages and are not silently truncated. The server pings clients every 30 seconds, removes disconnected or failed clients, and closes clients whose outgoing buffer exceeds 256 KiB. Shutdown removes the bus listener and closes WebSocket clients.
 
-### Client reconnection strategy for Phase 2.4
+### Browser WebSocket client utility
 
-There is no client reconnect utility yet; the React page is not integrated. The future consumer should:
+`src/lib/matchConnection.js` implements the tested connection utility. It is not started by the fixture UI. The utility:
 
-1. Keep a match-wide cursor and update it only after each ball is successfully applied. Do not reset it at an innings or simulator-cycle transition.
-2. Connect with `since=<last processed seq>` and treat `subscribed` with `replay: "in_progress"` as synchronizing. Treat `sync_complete` as connected.
-3. Ignore `seq <= cursor` as duplicates. Process only `seq === cursor + 1`; on a gap, close and reconnect with the unchanged cursor so the server replays the missing sequence.
-4. On close, expose reconnecting state and schedule one retry using full jitter: `random(0, min(30s, 500ms * 2^attempt))`. Reset the attempt count after `sync_complete`.
-5. On manual close or component unmount, clear the retry timer and close the current socket. Ensure only one connection attempt remains active.
+- accepts a match ID, starting cursor, configurable WebSocket URL/factory, injectable WebSocket constructor and timers, and `onBall`, state, message, and error callbacks;
+- enters `connecting`, `synchronizing`, `connected`, `reconnecting`, and `disconnected` states from protocol frames;
+- serializes ball processing and advances its match-wide cursor only after `onBall` resolves successfully;
+- drops duplicate/stale events, detects gaps, and reconnects from the unchanged cursor; innings and cycle transitions do not reset the cursor;
+- verifies `sync_complete.lastSeq` equals its processed cursor and never advances the cursor based on that acknowledgement alone;
+- uses full-jitter exponential backoff, starting at 500 ms and capped at 30 seconds, with eight retries before entering `disconnected`;
+- stops retrying on permanent `invalid_cursor`, `match_not_found`, and `unsupported_message` server errors;
+- clears timers and removes event handlers on `stop()`. A component can create it in an effect and call `stop()` in cleanup, including React StrictMode setup/cleanup cycles.
 
-This strategy is documentation for Phase 2.4, not an implemented frontend client.
+The server rejects a future cursor before WebSocket upgrade with HTTP `400`, which a browser WebSocket does not expose as an error frame. That transport failure is retried up to the utility limit, then enters `disconnected`; the caller can reset with `resetCursor(0)` and explicitly call `start()`.
+
+This utility is independently tested with a controlled transport. The match-centre UI remains fixture-only until Phase 2.5.
 
 ## Testing
 
@@ -323,16 +363,30 @@ From the repository root, run the backend tests:
 From the repository root, run the client checks:
 
 ```bash
-(cd client && npm run lint && npm run build)
+(cd client && npm run test)
+(cd client && npm run lint)
+(cd client && npm run build)
 ```
 
-The backend suite passed **62 tests across 6 files** in the latest run. Coverage includes health, auth, match read contracts, replay and live WebSocket behavior, simulator post-commit publication, cleanup, slow/failed subscriber isolation, and scoring. Tests use real loopback HTTP/WebSocket sockets with mocked Prisma data; they are not Supabase integration tests. A controlled 25-message loopback check measured from `publishBall()` to parsed client-message receipt: median **0.13 ms**, maximum **0.31 ms** in that run. This does not measure database replay time, external network latency, or production performance.
+Install backend dependencies before running the client tests; the client test script reuses `server/node_modules/vitest` rather than adding a second Vitest dependency.
+
+The frontend suite contains **30 tests across 3 files** for components, cricket display calculations, fixture contracts, and connection replay/retry behavior. Component tests render semantic HTML; WebSocket tests use an injected transport and timer. These are not backend or Supabase integration tests. The backend suite passed **62 tests across 6 files** in the current run; coverage includes health, auth, match read contracts, replay and live WebSocket behavior, simulator post-commit publication, cleanup, slow/failed subscriber isolation, and scoring. Backend tests use real loopback HTTP/WebSocket sockets with mocked Prisma data.
+
+A controlled 25-message loopback test measured backend `publishBall()` to parsed client-message receipt at median **0.05 ms** and maximum **0.12 ms** in the current run. It does not measure database replay time, external network latency, or production performance. The client production build and Oxlint checks pass; the UI has not been manually checked against the backend.
 
 From the repository root, start the backend in Terminal 1:
 
 ```bash
 (cd server && npm run dev)
 ```
+
+From the repository root, start the fixture-only client in a second terminal:
+
+```bash
+(cd client && npm run dev)
+```
+
+Open the local URL printed by Vite. `/matches` shows the fixture listing; open a card for its scoreboard, scorecard, and recent-delivery feed. No backend connection is made.
 
 In Terminal 2, connect with the installed Node.js `ws` package:
 
@@ -381,7 +435,10 @@ socket.close()
 ## Known limitations and setup dependencies
 
 - The backend needs a reachable PostgreSQL database, a `JWT_SECRET`, and a seeded `demo` match before it can start successfully.
-- The React page is still the Vite starter screen and is not connected to the backend.
+- The frontend is fixture-only. It does not call match, scorecard, or ball-history APIs and does not open the WebSocket connection.
+- The `demo-classic` completed example is not seeded backend data; only `demo` is the public seeded demo match.
+- Required run rate uses the simulator’s current 120-legal-ball limit because the match API does not expose an innings quota.
+- The current scorecard response contains dismissal counts but no dismissal type or definitive did-not-bat field.
 - The schema includes prediction and message models, but their APIs and business logic are not implemented.
 - Replay and race-free catch-up are covered by automated tests with mocked Prisma data. Manual end-to-end verification against a running backend and Supabase database is still pending.
 - The WebSocket route is public and does not authenticate clients or restrict `Origin`; add deployment policy before exposing it beyond the demo.
@@ -391,7 +448,7 @@ socket.close()
 
 ## Upcoming development roadmap
 
-1. Replace the starter page with the mobile-first match UI and connect it to match, scorecard, ball-history, and live delivery APIs.
+1. Integrate the fixture-backed match centre with match detail, scorecard, and ball APIs plus the sequence-aware WebSocket utility; protect newer state from stale REST responses and preserve the cursor across cycle changes.
 2. Implement predictions, settlement, and leaderboard behavior.
 3. Add match chat, rate limiting, and moderation.
 4. Integrate grounded AI commentary and Ask the Match using stored match data; keep AI work off the scoring path.

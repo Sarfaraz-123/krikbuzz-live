@@ -20,8 +20,8 @@ The hackathon brief asks for a mobile-first cricket experience that fans can kee
 
 | Status | What is present |
 | --- | --- |
-| Implemented | Express health, authentication, match list/detail, scorecard, and ball-history routes; a WebSocket delivery stream on the same HTTP server; server-side fan/admin roles; a persistent sequenced demo simulator; Prisma schema, initial migration, and idempotent seed. |
-| Verified | Supabase was migrated and seeded, admin login and Phase 2.1 match reads were manually checked, and simulator persistence was checked. All 49 automated tests pass. In a controlled loopback test, 25 bus events had 0.09 ms median and 1.33 ms maximum publish-to-client latency; this does not measure database or production network latency. |
+| Implemented | Express health, authentication, match list/detail, scorecard, and ball-history routes; same-server WebSocket live delivery and ordered sequence replay; server-side fan/admin roles; a persistent sequenced demo simulator; Prisma schema, initial migration, and idempotent seed. |
+| Verified | Earlier user-reported checks cover Supabase initialization and Phase 2.1 match reads. Phase 2.3 replay has automated tests only; manual end-to-end verification is pending. All 62 automated tests pass. A controlled loopback test measured bus-to-client latency; it does not measure database or production network latency. |
 | Present but not connected | The client remains the Vite starter screen. `@google/genai` is declared but unused; there is no Gemini integration. |
 | Not yet verified | Long-running simulator uptime, production deployment, multi-instance delivery, real-network one-second delivery, and the hackathon’s 50-client load target. |
 
@@ -29,7 +29,7 @@ The hackathon brief asks for a mobile-first cricket experience that fans can kee
 
 - `GET /api/health` returns exactly `{"status":"ok"}`.
 - Public match read APIs return persisted match summaries, current-cycle innings and scoreboard state, batting and bowling figures calculated from persisted deliveries, and sequence-ordered ball history for a `since` cursor.
-- WebSocket clients can subscribe to one match at `/ws?matchId=<id>`. Committed simulator deliveries are broadcast only to subscribers of that match.
+- WebSocket clients subscribe with `/ws?matchId=<id>&since=<seq>`. The server replays persisted deliveries after that cursor, then sends live deliveries to that match’s subscribers.
 - Signup creates fan accounts with Argon2id password hashes. Login issues JWT bearer tokens. Signup input cannot assign an admin role.
 - The seed creates or updates an admin account, India and Australia, 22 players, and the `demo` match with its initial innings state.
 - The server connects to PostgreSQL through Prisma and starts the in-process `demo` simulator during startup. Each simulator tick stores a ball and updates the innings and match state in a transaction. Delivery sequence numbers increase from the match’s stored `lastSeq`.
@@ -82,7 +82,7 @@ flowchart LR
   Browser -. "planned API integration" .-> API
 ```
 
-The simulator publishes to `ballBus` only after its Prisma transaction resolves. The WebSocket hub subscribes to that bus and sends each event to clients connected for the event’s match. Match read requests use repeatable-read database transactions to keep returned match sequence and innings state consistent with simulator commits.
+The simulator publishes to `ballBus` only after its Prisma transaction resolves. The WebSocket hub registers a client for buffering before it reads a repeatable-read `lastSeq` high-water mark, then pages through persisted balls up to that mark. Live events received during replay are buffered, deduplicated against history, drained in sequence order, and followed by `sync_complete`. Match read requests also use repeatable-read transactions.
 
 ## Project structure
 
@@ -255,13 +255,21 @@ ws://localhost:3000/ws?matchId=demo&since=0
 ws://localhost:3000/ws?matchId=demo&since=12
 ```
 
-Both `matchId` and `since` are required. For a first connection use `since=0`; reconnect clients should pass their last applied sequence. The cursor must be a non-negative database integer no greater than the match’s current `lastSeq`. The server acknowledges the subscription:
+Both `matchId` and `since` are required. For a first connection use `since=0`; a reconnect should pass the last delivery sequence the client successfully processed. The cursor must be a non-negative database integer no greater than the match’s current `lastSeq`.
+
+The server registers the upgraded socket for buffering before it reads the replay boundary. Once the repeatable-read lookup captures `headSeq`, the server acknowledges and begins replay:
 
 ```json
-{"type":"subscribed","matchId":"demo","since":12,"headSeq":25,"replay":"deferred"}
+{"type":"subscribed","matchId":"demo","since":12,"headSeq":25,"replay":"in_progress"}
 ```
 
-Each committed live delivery is then sent as a `type: "ball"` message using the same serialized fields as the REST ball-history response:
+Persisted deliveries with `since < seq <= headSeq` are sent in ascending order in batches of 100. The hub buffers post-boundary live events while replay is read and sent. It discards buffered events covered by the replay boundary, then drains later buffered events in ascending order. It sends `sync_complete` immediately before switching to live mode:
+
+```json
+{"type":"sync_complete","matchId":"demo","lastSeq":28}
+```
+
+Every delivery is sent as a `type: "ball"` message using the same serializer as the REST ball-history response:
 
 ```json
 {
@@ -288,9 +296,21 @@ Each committed live delivery is then sent as a `type: "ball"` message using the 
 }
 ```
 
-At this phase, `since` is validated and echoed, but historical deliveries are not replayed. `replay: "deferred"` makes that limitation explicit; only deliveries published after subscription are streamed. Phase 2.3 will add ordered catch-up before live delivery. Text messages from clients are answered with an `unsupported_message` error and the connection is closed.
+The subscription boundary closes the setup race: events committed before the high-water snapshot are in history; events committed after it are buffered because the socket is already registered. Duplicate overlap is removed by sequence. The hub does not skip gaps: a missing historical or live sequence produces a `sequence_gap` error and closes that connection with code `1011`, allowing the client to retry from its last processed cursor. Client text messages receive an `unsupported_message` error and close with code `1008`.
 
-Invalid connection parameters are rejected before upgrade with HTTP `400`; an unknown match gets `404`; a database lookup failure gets `503`. A cursor ahead of `lastSeq` gets `400`. Duplicate or stale bus sequences are dropped. The server pings clients every 30 seconds, removes disconnected or failed clients, and closes slow clients whose buffered output exceeds 256 KiB. Shutdown removes the bus listener and closes WebSocket clients.
+Invalid connection parameters are rejected before upgrade with HTTP `400`; an unknown match gets `404`; a database lookup failure gets `503`. A cursor ahead of `lastSeq` gets `400`. Replay database failures return a generic `replay_failed` frame and close with code `1011`. The per-client live-during-replay buffer is bounded to 256 KiB or 1,000 events; overflow closes with code `1013` so the client can retry from its last processed cursor. Replay queries use bounded 100-row pages and are not silently truncated. The server pings clients every 30 seconds, removes disconnected or failed clients, and closes clients whose outgoing buffer exceeds 256 KiB. Shutdown removes the bus listener and closes WebSocket clients.
+
+### Client reconnection strategy for Phase 2.4
+
+There is no client reconnect utility yet; the React page is not integrated. The future consumer should:
+
+1. Keep a match-wide cursor and update it only after each ball is successfully applied. Do not reset it at an innings or simulator-cycle transition.
+2. Connect with `since=<last processed seq>` and treat `subscribed` with `replay: "in_progress"` as synchronizing. Treat `sync_complete` as connected.
+3. Ignore `seq <= cursor` as duplicates. Process only `seq === cursor + 1`; on a gap, close and reconnect with the unchanged cursor so the server replays the missing sequence.
+4. On close, expose reconnecting state and schedule one retry using full jitter: `random(0, min(30s, 500ms * 2^attempt))`. Reset the attempt count after `sync_complete`.
+5. On manual close or component unmount, clear the retry timer and close the current socket. Ensure only one connection attempt remains active.
+
+This strategy is documentation for Phase 2.4, not an implemented frontend client.
 
 ## Testing
 
@@ -306,7 +326,7 @@ From the repository root, run the client checks:
 (cd client && npm run lint && npm run build)
 ```
 
-The backend tests cover health, auth, match read contracts, WebSocket validation and broadcasting, simulator post-commit publication, cleanup, slow/failed subscriber isolation, and scoring. WebSocket tests use real loopback HTTP/WebSocket sockets with a mocked match lookup; the 25-message latency check measured from `publishBall()` to parsed client-message receipt. These tests do not measure database or production network latency. The current test run passed 49 tests across 6 files.
+The backend suite passed **62 tests across 6 files** in the latest run. Coverage includes health, auth, match read contracts, replay and live WebSocket behavior, simulator post-commit publication, cleanup, slow/failed subscriber isolation, and scoring. Tests use real loopback HTTP/WebSocket sockets with mocked Prisma data; they are not Supabase integration tests. A controlled 25-message loopback check measured from `publishBall()` to parsed client-message receipt: median **0.13 ms**, maximum **0.31 ms** in that run. This does not measure database replay time, external network latency, or production performance.
 
 From the repository root, start the backend in Terminal 1:
 
@@ -321,13 +341,30 @@ cd server
 node --input-type=module -e 'import WebSocket from "ws"; const socket = new WebSocket("ws://localhost:3000/ws?matchId=demo&since=0"); socket.on("message", (data) => console.log(data.toString())); socket.on("close", () => console.log("WebSocket closed"));'
 ```
 
-The first frame reports `replay: "deferred"`; later frames are live ball events. Open the same command in a second terminal to check fan-out. To test another match, replace `demo` with an existing match ID.
+The first frame reports `replay: "in_progress"`, followed by ordered historical ball events and a `sync_complete` frame; later frames are live events. Open the same command in a second terminal to check fan-out.
+
+For a manual reconnect check, note the last `seq` you processed, stop the first client, then edit its URL to use `since=<that seq>` and start it again. Confirm it receives strictly higher sequences in order, reaches `sync_complete`, then continues with live events. No end-to-end manual verification has been claimed for this phase yet.
 
 In a browser console, the equivalent is:
 
 ```js
-const socket = new WebSocket('ws://localhost:3000/ws?matchId=demo&since=0')
-socket.onmessage = ({ data }) => console.log(JSON.parse(data))
+let lastProcessedSeq = 0
+const socket = new WebSocket(`ws://localhost:3000/ws?matchId=demo&since=${lastProcessedSeq}`)
+socket.onmessage = ({ data }) => {
+  const message = JSON.parse(data)
+  if (message.type === 'ball') {
+    if (message.seq <= lastProcessedSeq) return
+    if (message.seq !== lastProcessedSeq + 1) {
+      console.error('Sequence gap; reconnect using', lastProcessedSeq)
+      socket.close()
+      return
+    }
+    console.log(message)
+    lastProcessedSeq = message.seq
+  } else {
+    console.log(message)
+  }
+}
 // Close when done:
 socket.close()
 ```
@@ -346,7 +383,7 @@ socket.close()
 - The backend needs a reachable PostgreSQL database, a `JWT_SECRET`, and a seeded `demo` match before it can start successfully.
 - The React page is still the Vite starter screen and is not connected to the backend.
 - The schema includes prediction and message models, but their APIs and business logic are not implemented.
-- WebSocket delivery is live-only in this phase. The cursor is acknowledged but historical replay and race-free reconnect catch-up are not implemented yet.
+- Replay and race-free catch-up are covered by automated tests with mocked Prisma data. Manual end-to-end verification against a running backend and Supabase database is still pending.
 - The WebSocket route is public and does not authenticate clients or restrict `Origin`; add deployment policy before exposing it beyond the demo.
 - `@google/genai` is present in server dependencies but unused in source. There is no Gemini commentary, Q&A, or moderation implementation.
 - The simulator is in-process. There is no distributed leader election or multi-instance coordination; run one backend instance for the demo.
@@ -354,9 +391,8 @@ socket.close()
 
 ## Upcoming development roadmap
 
-1. Implement ordered reconnect replay before switching a reconnected client to live WebSocket delivery.
-2. Replace the starter page with the mobile-first match UI and connect it to match, scorecard, ball-history, and live delivery APIs.
-3. Implement predictions, settlement, and leaderboard behavior.
-4. Add match chat, rate limiting, and moderation.
-5. Integrate grounded AI commentary and Ask the Match using stored match data; keep AI work off the scoring path.
-6. Add database integration tests, accessibility checks, long-running simulator checks, and multi-client realtime/load verification.
+1. Replace the starter page with the mobile-first match UI and connect it to match, scorecard, ball-history, and live delivery APIs.
+2. Implement predictions, settlement, and leaderboard behavior.
+3. Add match chat, rate limiting, and moderation.
+4. Integrate grounded AI commentary and Ask the Match using stored match data; keep AI work off the scoring path.
+5. Add database integration tests, accessibility checks, long-running simulator checks, and multi-client realtime/load verification.

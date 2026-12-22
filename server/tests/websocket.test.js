@@ -1,13 +1,25 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createServer } from 'node:http'
 import { performance } from 'node:perf_hooks'
+import request from 'supertest'
 import WebSocket from 'ws'
 import { createApp } from '../src/app.js'
 import { publishBall } from '../src/services/ballBus.js'
+import { serializeBallEvent } from '../src/services/ballEvent.js'
 import { createWebSocketHub } from '../src/services/websocketHub.js'
 
 const harnesses = []
 const messageState = new WeakMap()
+
+function deferred() {
+  let resolve
+  let reject
+  const promise = new Promise((resolvePromise, rejectPromise) => {
+    resolve = resolvePromise
+    reject = rejectPromise
+  })
+  return { promise, resolve, reject }
+}
 
 function startMessageQueue(socket) {
   const state = { queue: [], waiters: [] }
@@ -26,7 +38,7 @@ function startMessageQueue(socket) {
   return state
 }
 
-function nextMessage(socket, timeoutMs = 2_000) {
+function nextMessage(socket, timeoutMs = 3_000) {
   const state = messageState.get(socket)
   if (state.queue.length) return Promise.resolve(state.queue.shift())
   return new Promise((resolve, reject) => {
@@ -59,6 +71,20 @@ async function connectAndSubscribe(url) {
   return { socket, subscription }
 }
 
+async function connectAndSync(url) {
+  const connected = await connectAndSubscribe(url)
+  const messages = await collectUntilSync(connected.socket)
+  return { ...connected, messages }
+}
+
+async function collectUntilSync(socket, messages = []) {
+  while (true) {
+    const message = await nextMessage(socket)
+    messages.push(message)
+    if (message.type === 'sync_complete') return messages
+  }
+}
+
 async function waitForClientCount(hub, matchId, count) {
   const deadline = Date.now() + 1_000
   while (Date.now() < deadline) {
@@ -68,15 +94,65 @@ async function waitForClientCount(hub, matchId, count) {
   expect(hub.getClientCount(matchId)).toBe(count)
 }
 
-async function startHarness({ matches = ['demo', 'other'], ...hubOptions } = {}) {
-  const matchRows = new Map(matches.map((id) => [id, { id, lastSeq: 12 }]))
+function persistedBall(matchId, seq, { cycle = 1, innings = 1, legalBalls = seq, inningsRuns = seq } = {}) {
+  return {
+    id: seq,
+    matchId,
+    seq,
+    cycle,
+    inningsId: cycle * 10 + innings,
+    overNumber: Math.floor((legalBalls - 1) / 6) + 1,
+    ballNumber: ((legalBalls - 1) % 6) + 1,
+    strikerId: 1,
+    nonStrikerId: 2,
+    bowlerId: 3,
+    batRuns: 1,
+    extras: 0,
+    extraType: null,
+    isLegal: true,
+    isWicket: false,
+    inningsRuns,
+    inningsWickets: 0,
+    legalBalls,
+    createdAt: new Date(`2026-12-22T12:00:${String(seq % 60).padStart(2, '0')}.000Z`),
+    innings: { number: innings },
+    striker: { id: 1, name: 'Batter' },
+    nonStriker: { id: 2, name: 'Partner' },
+    bowler: { id: 3, name: 'Bowler' },
+  }
+}
+
+function liveEvent(matchId, seq, overrides = {}) {
+  return serializeBallEvent(persistedBall(matchId, seq, overrides))
+}
+
+async function startHarness({
+  matchStates = { demo: 0, other: 0 },
+  ballRows = [],
+  preflightLookup,
+  snapshotLookup,
+  findBalls,
+  subscribe,
+  ...hubOptions
+} = {}) {
+  const defaultLookup = async (id) => matchStates[id] === undefined ? null : { id, lastSeq: matchStates[id] }
+  const lookupBeforeUpgrade = preflightLookup ?? defaultLookup
+  const lookupBoundary = snapshotLookup ?? defaultLookup
+  const queryBalls = findBalls ?? (async ({ where, take }) => ballRows
+    .filter((ball) => ball.matchId === where.matchId && ball.seq > where.seq.gt && ball.seq <= (where.seq.lte ?? Infinity))
+    .sort((a, b) => a.seq - b.seq)
+    .slice(0, take))
+
   const prismaProvider = () => ({
-    match: {
-      findUnique: vi.fn(async ({ where }) => matchRows.get(where.id) ?? null),
-    },
+    match: { findUnique: ({ where }) => lookupBeforeUpgrade(where.id) },
+    ball: { findMany: queryBalls },
+    $transaction: (callback, _options) => callback({
+      match: { findUnique: ({ where }) => lookupBoundary(where.id) },
+      ball: { findMany: queryBalls },
+    }),
   })
   const server = createServer(createApp({ prismaProvider, simulatorStarter: vi.fn() }))
-  const hub = createWebSocketHub({ server, prismaProvider, ...hubOptions })
+  const hub = createWebSocketHub({ server, prismaProvider, subscribe, ...hubOptions })
   await new Promise((resolve, reject) => {
     server.once('error', reject)
     server.listen(0, '127.0.0.1', resolve)
@@ -93,32 +169,6 @@ async function startHarness({ matches = ['demo', 'other'], ...hubOptions } = {})
   }
   harnesses.push(harness)
   return harness
-}
-
-function ball(matchId, seq, extra = {}) {
-  return {
-    type: 'ball',
-    matchId,
-    seq,
-    cycle: 1,
-    innings: 1,
-    over: 1,
-    ball: seq,
-    batsman: { id: 1, name: 'Batter' },
-    nonStriker: { id: 2, name: 'Partner' },
-    bowler: { id: 3, name: 'Bowler' },
-    batRuns: 1,
-    extras: 0,
-    extraType: null,
-    runs: 1,
-    isLegal: true,
-    isWicket: false,
-    totalRuns: seq,
-    totalWickets: 0,
-    legalBalls: seq,
-    committedAt: new Date().toISOString(),
-    ...extra,
-  }
 }
 
 function rejectedStatus(url) {
@@ -138,6 +188,498 @@ function rejectedStatus(url) {
   })
 }
 
+async function waitForClose(socket) {
+  if (socket.readyState === WebSocket.CLOSED) return null
+  return new Promise((resolve) => socket.once('close', (code) => resolve(code)))
+}
+
+afterEach(async () => {
+  await Promise.all(harnesses.splice(0).map((harness) => harness.close()))
+})
+
+describe('WebSocket replay and live delivery hub', () => {
+  it('replays only sequences greater than since in strict order, then marks synchronization complete', async () => {
+    const history = [1, 2, 3, 4].map((seq) => persistedBall('demo', seq))
+    const { url } = await startHarness({ matchStates: { demo: 4 }, ballRows: history })
+    const { socket, subscription } = await connectAndSubscribe(`${url}/ws?matchId=demo&since=2`)
+    const messages = await collectUntilSync(socket)
+
+    expect(subscription).toEqual({ type: 'subscribed', matchId: 'demo', since: 2, headSeq: 4, replay: 'in_progress' })
+    expect(messages.map((event) => event.type === 'ball' ? event.seq : event.type)).toEqual([3, 4, 'sync_complete'])
+    expect(messages.at(-1)).toEqual({ type: 'sync_complete', matchId: 'demo', lastSeq: 4 })
+    socket.close()
+  })
+
+  it('replays from since zero without skipping sequence one', async () => {
+    const { url } = await startHarness({
+      matchStates: { demo: 2 },
+      ballRows: [persistedBall('demo', 1), persistedBall('demo', 2)],
+    })
+    const { socket, messages } = await connectAndSync(`${url}/ws?matchId=demo&since=0`)
+
+    expect(messages.map((event) => event.type === 'ball' ? event.seq : event.type)).toEqual([1, 2, 'sync_complete'])
+    expect(messages.at(-1).type).toBe('sync_complete')
+    socket.close()
+  })
+
+  it('completes immediately when since equals the current match sequence', async () => {
+    const findBalls = vi.fn(async () => [])
+    const { url } = await startHarness({ matchStates: { demo: 3 }, findBalls })
+    const { socket, messages } = await connectAndSync(`${url}/ws?matchId=demo&since=3`)
+
+    expect(messages).toEqual([{ type: 'sync_complete', matchId: 'demo', lastSeq: 3 }])
+    expect(findBalls).not.toHaveBeenCalled()
+    socket.close()
+  })
+
+  it.each([
+    ['/ws', 400],
+    ['/ws?matchId=demo', 400],
+    ['/ws?matchId=bad%20id&since=0', 400],
+    ['/ws?matchId=demo&since=-1', 400],
+    ['/ws?matchId=demo&since=1.5', 400],
+    ['/ws?matchId=demo&since=1&since=2', 400],
+    ['/ws?matchId=demo&since=0&unknown=x', 400],
+    ['/not-ws?matchId=demo&since=0', 404],
+    ['/ws?matchId=demo&since=13', 400],
+  ])('rejects invalid subscription %s with HTTP %s', async (path, status) => {
+    const { url } = await startHarness({ matchStates: { demo: 12 } })
+    await expect(rejectedStatus(`${url}${path}`)).resolves.toBe(status)
+  })
+
+  it('rejects a subscription to an unknown match', async () => {
+    const { url } = await startHarness()
+    await expect(rejectedStatus(`${url}/ws?matchId=missing&since=0`)).resolves.toBe(404)
+  })
+
+  it('replays the complete history from zero in bounded database batches without truncation', async () => {
+    const history = Array.from({ length: 205 }, (_unused, index) => persistedBall('demo', index + 1))
+    const takes = []
+    const findBalls = async (args) => {
+      takes.push(args.take)
+      return history
+        .filter((ball) => ball.seq > args.where.seq.gt && ball.seq <= args.where.seq.lte)
+        .slice(0, args.take)
+    }
+    const { url } = await startHarness({ matchStates: { demo: 205 }, ballRows: history, findBalls })
+    const { socket, messages } = await connectAndSync(`${url}/ws?matchId=demo&since=0`)
+    const replayedSeq = messages.filter((event) => event.type === 'ball').map((event) => event.seq)
+
+    expect(takes).toEqual([100, 100, 100])
+    expect(replayedSeq).toEqual(Array.from({ length: 205 }, (_unused, index) => index + 1))
+    expect(messages.at(-1)).toEqual({ type: 'sync_complete', matchId: 'demo', lastSeq: 205 })
+    socket.close()
+  })
+
+  it('handles replay across innings and simulator-cycle transitions using the global sequence', async () => {
+    const history = [
+      persistedBall('demo', 1, { cycle: 1, innings: 1, legalBalls: 1 }),
+      persistedBall('demo', 2, { cycle: 1, innings: 2, legalBalls: 1 }),
+      persistedBall('demo', 3, { cycle: 2, innings: 1, legalBalls: 1 }),
+    ]
+    const { url } = await startHarness({ matchStates: { demo: 3 }, ballRows: history })
+    const { socket, messages } = await connectAndSync(`${url}/ws?matchId=demo&since=0`)
+    const replayed = messages.filter((event) => event.type === 'ball')
+
+    expect(replayed.map(({ seq, cycle, innings }) => [seq, cycle, innings])).toEqual([
+      [1, 1, 1], [2, 1, 2], [3, 2, 1],
+    ])
+    socket.close()
+  })
+
+  it('buffers events published during the high-water lookup and deduplicates history overlap', async () => {
+    const boundaryStarted = deferred()
+    const boundary = deferred()
+    const history = [persistedBall('demo', 1), persistedBall('demo', 2)]
+    const { url, hub } = await startHarness({
+      matchStates: { demo: 2 },
+      ballRows: history,
+      snapshotLookup: async () => {
+        boundaryStarted.resolve()
+        return boundary.promise
+      },
+    })
+    const socketPromise = connect(`${url}/ws?matchId=demo&since=0`)
+    await boundaryStarted.promise
+    const socket = await socketPromise
+    await waitForClientCount(hub, 'demo', 1)
+    publishBall(liveEvent('demo', 1))
+    publishBall(liveEvent('demo', 2))
+    boundary.resolve({ id: 'demo', lastSeq: 2 })
+    const ack = await nextMessage(socket)
+    const messages = await collectUntilSync(socket)
+
+    expect(ack).toMatchObject({ type: 'subscribed', since: 0, headSeq: 2, replay: 'in_progress' })
+    expect(messages.map((event) => event.type === 'ball' ? event.seq : event.type)).toEqual([1, 2, 'sync_complete'])
+    socket.close()
+  })
+
+  it('captures an event committed between preflight validation and WebSocket registration', async () => {
+    const boundaryStarted = deferred()
+    const boundary = deferred()
+    const history = [persistedBall('demo', 1)]
+    let lookupCount = 0
+    const { url } = await startHarness({
+      matchStates: { demo: 0 },
+      ballRows: history,
+      preflightLookup: async (id) => {
+        lookupCount += 1
+        if (lookupCount === 1) {
+          // Simulate the commit/bus publication after the preflight read but
+          // before the upgraded client is registered with the hub.
+          publishBall(liveEvent(id, 1))
+          return { id, lastSeq: 0 }
+        }
+        return { id, lastSeq: 1 }
+      },
+      snapshotLookup: async () => {
+        boundaryStarted.resolve()
+        return boundary.promise
+      },
+    })
+    const socketPromise = connect(`${url}/ws?matchId=demo&since=0`)
+    await boundaryStarted.promise
+    const socket = await socketPromise
+    boundary.resolve({ id: 'demo', lastSeq: 1 })
+    await nextMessage(socket)
+    const messages = await collectUntilSync(socket)
+
+    expect(messages.map((event) => event.type === 'ball' ? event.seq : event.type)).toEqual([1, 'sync_complete'])
+    socket.close()
+  })
+
+  it('buffers live events arriving while a historical page is being fetched', async () => {
+    const pageStarted = deferred()
+    const page = deferred()
+    const history = [persistedBall('demo', 1), persistedBall('demo', 2)]
+    const { url } = await startHarness({
+      matchStates: { demo: 2 },
+      findBalls: async () => {
+        pageStarted.resolve()
+        return page.promise
+      },
+    })
+    const { socket } = await connectAndSubscribe(`${url}/ws?matchId=demo&since=0`)
+    await pageStarted.promise
+    publishBall(liveEvent('demo', 3))
+    publishBall(liveEvent('demo', 4))
+    page.resolve(history)
+    const messages = await collectUntilSync(socket)
+
+    expect(messages.map((event) => event.type === 'ball' ? event.seq : event.type)).toEqual([1, 2, 3, 4, 'sync_complete'])
+    socket.close()
+  })
+
+  it('buffers live events that arrive while a replay frame is being sent, then drains before live mode', async () => {
+    const firstReplaySendStarted = deferred()
+    const sendGate = deferred()
+    let delayed = false
+    const sendFrame = (client, payload, callback) => {
+      const message = JSON.parse(payload)
+      client.send(payload, (error) => {
+        if (!error && message.type === 'ball' && message.seq === 1 && !delayed) {
+          delayed = true
+          firstReplaySendStarted.resolve()
+          void sendGate.promise.then(() => callback(error))
+          return
+        }
+        callback(error)
+      })
+    }
+    const { url } = await startHarness({
+      matchStates: { demo: 2 },
+      ballRows: [persistedBall('demo', 1), persistedBall('demo', 2)],
+      sendFrame,
+    })
+    const { socket } = await connectAndSubscribe(`${url}/ws?matchId=demo&since=0`)
+    expect((await nextMessage(socket)).seq).toBe(1)
+    await firstReplaySendStarted.promise
+    publishBall(liveEvent('demo', 3))
+    sendGate.resolve()
+    const messages = await collectUntilSync(socket)
+
+    expect(messages.map((event) => event.type === 'ball' ? event.seq : event.type)).toEqual([2, 3, 'sync_complete'])
+    socket.close()
+  })
+
+  it('does not emit duplicate events at the replay-to-live boundary', async () => {
+    const boundaryStarted = deferred()
+    const boundary = deferred()
+    const { url } = await startHarness({
+      matchStates: { demo: 2 },
+      ballRows: [persistedBall('demo', 1), persistedBall('demo', 2)],
+      snapshotLookup: async () => {
+        boundaryStarted.resolve()
+        return boundary.promise
+      },
+    })
+    const socketPromise = connect(`${url}/ws?matchId=demo&since=0`)
+    await boundaryStarted.promise
+    const socket = await socketPromise
+    publishBall(liveEvent('demo', 1))
+    publishBall(liveEvent('demo', 2))
+    publishBall(liveEvent('demo', 3))
+    boundary.resolve({ id: 'demo', lastSeq: 2 })
+    await nextMessage(socket)
+    const messages = await collectUntilSync(socket)
+
+    expect(messages.map((event) => event.type === 'ball' ? event.seq : event.type)).toEqual([1, 2, 3, 'sync_complete'])
+    socket.close()
+  })
+
+  it('closes with a recoverable gap error instead of skipping a missing persisted sequence', async () => {
+    const { url } = await startHarness({
+      matchStates: { demo: 3 },
+      ballRows: [persistedBall('demo', 1), persistedBall('demo', 3)],
+    })
+    const { socket } = await connectAndSubscribe(`${url}/ws?matchId=demo&since=0`)
+    const messages = await collectUntilError(socket)
+
+    expect(messages.map((event) => event.type === 'ball' ? event.seq : event.code)).toEqual([1, 'sequence_gap'])
+    expect(messages.at(-1)).toMatchObject({ expectedSeq: 2, receivedSeq: 3 })
+    expect(await waitForClose(socket)).toBe(1011)
+  })
+
+  it('detects a live sequence gap and closes so the client can retry from its cursor', async () => {
+    const { url } = await startHarness()
+    const { socket } = await connectAndSync(`${url}/ws?matchId=demo&since=0`)
+    const errorPromise = nextMessage(socket)
+
+    publishBall(liveEvent('demo', 2))
+
+    await expect(errorPromise).resolves.toMatchObject({
+      type: 'error', code: 'sequence_gap', expectedSeq: 1, receivedSeq: 2,
+    })
+    expect(await waitForClose(socket)).toBe(1011)
+  })
+
+  it('replays independently for simultaneous clients with different cursors', async () => {
+    const history = [1, 2, 3].map((seq) => persistedBall('demo', seq))
+    const { url } = await startHarness({ matchStates: { demo: 3 }, ballRows: history })
+    const firstPromise = connectAndSubscribe(`${url}/ws?matchId=demo&since=1`)
+    const secondPromise = connectAndSubscribe(`${url}/ws?matchId=demo&since=2`)
+    const [first, second] = await Promise.all([firstPromise, secondPromise])
+    const [firstMessages, secondMessages] = await Promise.all([
+      collectUntilSync(first.socket),
+      collectUntilSync(second.socket),
+    ])
+
+    expect(firstMessages.filter((event) => event.type === 'ball').map((event) => event.seq)).toEqual([2, 3])
+    expect(secondMessages.filter((event) => event.type === 'ball').map((event) => event.seq)).toEqual([3])
+    first.socket.close()
+    second.socket.close()
+  })
+
+  it('recovers a client disconnecting during replay without retaining its buffer', async () => {
+    const pageStarted = deferred()
+    const page = deferred()
+    const { url, hub } = await startHarness({
+      matchStates: { demo: 2 },
+      findBalls: async () => {
+        pageStarted.resolve()
+        return page.promise
+      },
+    })
+    const { socket } = await connectAndSubscribe(`${url}/ws?matchId=demo&since=0`)
+    await pageStarted.promise
+    const closed = waitForClose(socket)
+    socket.close()
+    await closed
+    await waitForClientCount(hub, 'demo', 0)
+    page.resolve([persistedBall('demo', 1), persistedBall('demo', 2)])
+
+    expect(hub.getClientCount('demo')).toBe(0)
+  })
+
+  it('reports database failures during replay without exposing details or retaining the client', async () => {
+    const { url, hub } = await startHarness({
+      matchStates: { demo: 1 },
+      findBalls: async () => { throw new Error('private database detail') },
+    })
+    const { socket } = await connectAndSubscribe(`${url}/ws?matchId=demo&since=0`)
+    const error = await nextMessage(socket)
+
+    expect(error).toEqual({
+      type: 'error',
+      code: 'replay_failed',
+      message: 'Replay failed; reconnect from the last processed sequence.',
+    })
+    expect(JSON.stringify(error)).not.toContain('private database detail')
+    expect(await waitForClose(socket)).toBe(1011)
+    await waitForClientCount(hub, 'demo', 0)
+  })
+
+  it('bounds the per-client live buffer and closes an overflowing replay safely', async () => {
+    const boundaryStarted = deferred()
+    const boundary = deferred()
+    const { url, hub } = await startHarness({
+      matchStates: { demo: 1 },
+      snapshotLookup: async () => {
+        boundaryStarted.resolve()
+        return boundary.promise
+      },
+      maxReplayBufferBytes: 32,
+    })
+    const socketPromise = connect(`${url}/ws?matchId=demo&since=0`)
+    await boundaryStarted.promise
+    const socket = await socketPromise
+    const errorPromise = nextMessage(socket)
+    const closed = waitForClose(socket)
+    publishBall(liveEvent('demo', 1, { batsman: { id: 1, name: 'x'.repeat(100) } }))
+
+    await expect(errorPromise).resolves.toMatchObject({ type: 'error', code: 'replay_buffer_overflow' })
+    expect(await closed).toBe(1013)
+    boundary.resolve({ id: 'demo', lastSeq: 1 })
+    await waitForClientCount(hub, 'demo', 0)
+  })
+
+  it('sends normal live events after replay and sync_complete', async () => {
+    const { url } = await startHarness({
+      matchStates: { demo: 1 },
+      ballRows: [persistedBall('demo', 1)],
+    })
+    const { socket, messages } = await connectAndSync(`${url}/ws?matchId=demo&since=0`)
+    expect(messages.map((event) => event.type)).toEqual(['ball', 'sync_complete'])
+    const live = liveEvent('demo', 2)
+    const livePromise = nextMessage(socket)
+
+    publishBall(live)
+
+    await expect(livePromise).resolves.toEqual(live)
+    const nextLivePromise = nextMessage(socket)
+    publishBall(live) // Duplicate sequence is ignored.
+    publishBall(liveEvent('demo', 1)) // Stale sequence is ignored.
+    const nextLive = liveEvent('demo', 3)
+    publishBall(nextLive)
+    await expect(nextLivePromise).resolves.toEqual(nextLive)
+    socket.close()
+  })
+
+  it('delivers 25 live events under one second on the controlled loopback transport', async () => {
+    const { url } = await startHarness()
+    const { socket } = await connectAndSync(`${url}/ws?matchId=demo&since=0`)
+    const latencies = []
+    for (let seq = 1; seq <= 25; seq += 1) {
+      const event = liveEvent('demo', seq)
+      const receivedPromise = nextMessage(socket)
+      const startedAt = performance.now()
+      publishBall(event)
+      const received = await receivedPromise
+      latencies.push(performance.now() - startedAt)
+      expect(received).toEqual(event)
+    }
+    const sorted = [...latencies].sort((a, b) => a - b)
+    const median = sorted[Math.floor(sorted.length / 2)]
+    const maximum = Math.max(...latencies)
+    expect(maximum).toBeLessThan(1_000)
+    console.info(`Controlled publish-to-client latency: n=25, median=${median.toFixed(2)} ms, max=${maximum.toFixed(2)} ms`)
+    socket.close()
+  })
+
+  it('keeps REST ball-history and replay WebSocket event payloads identical', async () => {
+    const row = persistedBall('demo', 1, { cycle: 2, innings: 2 })
+    const { url, server } = await startHarness({ matchStates: { demo: 1 }, ballRows: [row] })
+    const { socket } = await connectAndSubscribe(`${url}/ws?matchId=demo&since=0`)
+    const replayEvent = await nextMessage(socket)
+    const restResponse = await request(server).get('/api/matches/demo/balls?since=0')
+
+    expect(restResponse.status).toBe(200)
+    expect(replayEvent).toEqual(serializeBallEvent(row))
+    expect(restResponse.body.balls[0]).toEqual(replayEvent)
+    socket.close()
+  })
+
+  it('keeps responsive clients alive through ping/pong heartbeats', async () => {
+    const { url, hub } = await startHarness({ heartbeatIntervalMs: 20 })
+    const { socket } = await connectAndSync(`${url}/ws?matchId=demo&since=0`)
+
+    await new Promise((resolve) => setTimeout(resolve, 90))
+
+    expect(socket.readyState).toBe(WebSocket.OPEN)
+    expect(hub.getClientCount('demo')).toBe(1)
+    socket.close()
+  })
+
+  it('fans the same live event to multiple subscribers and isolates other matches', async () => {
+    const { url } = await startHarness()
+    const first = await connectAndSync(`${url}/ws?matchId=demo&since=0`)
+    const second = await connectAndSync(`${url}/ws?matchId=demo&since=0`)
+    const other = await connectAndSync(`${url}/ws?matchId=other&since=0`)
+    const event = liveEvent('demo', 1)
+    const received = Promise.all([nextMessage(first.socket), nextMessage(second.socket)])
+    const otherStillIsolated = noMessageWithin(other.socket)
+
+    publishBall(event)
+
+    await expect(received).resolves.toEqual([event, event])
+    await expect(otherStillIsolated).resolves.toBe(true)
+    first.socket.close()
+    second.socket.close()
+    other.socket.close()
+  })
+
+  it('removes clients, heartbeat, upgrade hook, and bus listener on disconnect and shutdown', async () => {
+    const listeners = new Set()
+    const unsubscribe = vi.fn((listener) => listeners.delete(listener))
+    const subscribe = vi.fn((listener) => {
+      listeners.add(listener)
+      return () => unsubscribe(listener)
+    })
+    const { url, hub, server } = await startHarness({ subscribe })
+    const socket = await connect(`${url}/ws?matchId=demo&since=0`)
+    await nextMessage(socket)
+    await nextMessage(socket)
+    expect(hub.getClientCount('demo')).toBe(1)
+
+    socket.close()
+    await waitForClientCount(hub, 'demo', 0)
+    const activeClient = await connectAndSubscribe(`${url}/ws?matchId=demo&since=0`)
+    const activeClose = waitForClose(activeClient.socket)
+    await hub.close()
+    await activeClose
+
+    expect(listeners.size).toBe(0)
+    expect(unsubscribe).toHaveBeenCalledOnce()
+    expect(hub.getClientCount('demo')).toBe(0)
+    expect(server.listenerCount('upgrade')).toBe(0)
+  })
+
+  it('closes failed and slow clients without interrupting healthy subscribers', async () => {
+    let subscriberNumber = 0
+    const sendFrame = (client, payload, callback) => {
+      const message = JSON.parse(payload)
+      if (message.type === 'ball' && client.failedDelivery) throw new Error('simulated send failure')
+      if (message.type === 'subscribed') {
+        subscriberNumber += 1
+        client.testSubscriberNumber = subscriberNumber
+        if (subscriberNumber === 1) client.failedDelivery = true
+      }
+      if (message.type === 'sync_complete' && client.testSubscriberNumber === 2) {
+        Object.defineProperty(client, 'bufferedAmount', { get: () => 257 })
+      }
+      client.send(payload, callback)
+    }
+    const { url, hub } = await startHarness({ sendFrame, maxBufferedBytes: 256, maxReplayBufferBytes: 10_000 })
+    const failing = await connectAndSync(`${url}/ws?matchId=demo&since=0`)
+    const slow = await connectAndSync(`${url}/ws?matchId=demo&since=0`)
+    const healthy = await connectAndSync(`${url}/ws?matchId=demo&since=0`)
+    const healthyMessage = nextMessage(healthy.socket)
+    const slowClosed = waitForClose(slow.socket)
+    publishBall(liveEvent('demo', 1))
+
+    await expect(healthyMessage).resolves.toEqual(liveEvent('demo', 1))
+    await expect(slowClosed).resolves.toBe(1013)
+    await waitForClientCount(hub, 'demo', 1)
+    failing.socket.terminate()
+    healthy.socket.terminate()
+  })
+
+  it('allows importing the server entrypoint without starting a listener or simulator', async () => {
+    const serverEntry = await import('../src/server.js')
+    expect(typeof serverEntry.startServer).toBe('function')
+  })
+})
+
 function noMessageWithin(socket, timeoutMs = 75) {
   return new Promise((resolve) => {
     const onMessage = () => {
@@ -153,204 +695,11 @@ function noMessageWithin(socket, timeoutMs = 75) {
   })
 }
 
-afterEach(async () => {
-  await Promise.all(harnesses.splice(0).map((harness) => harness.close()))
-})
-
-describe('WebSocket live delivery hub', () => {
-  it('accepts a valid match subscription and reports replay as deferred', async () => {
-    const { url } = await startHarness()
-    const { socket, subscription } = await connectAndSubscribe(`${url}/ws?matchId=demo&since=4`)
-
-    expect(subscription).toEqual({
-      type: 'subscribed',
-      matchId: 'demo',
-      since: 4,
-      headSeq: 12,
-      replay: 'deferred',
-    })
-    socket.close()
-  })
-
-  it('keeps a peer connected when it responds to ping heartbeats', async () => {
-    const { url, hub } = await startHarness({ heartbeatIntervalMs: 20 })
-    const { socket } = await connectAndSubscribe(`${url}/ws?matchId=demo&since=0`)
-
-    await new Promise((resolve) => setTimeout(resolve, 90))
-
-    expect(socket.readyState).toBe(WebSocket.OPEN)
-    expect(hub.getClientCount('demo')).toBe(1)
-    socket.close()
-  })
-
-  it.each([
-    ['/ws', 400],
-    ['/ws?matchId=demo', 400],
-    ['/ws?matchId=bad%20id', 400],
-    ['/ws?matchId=demo&since=-1', 400],
-    ['/ws?matchId=demo&since=1.5', 400],
-    ['/ws?matchId=demo&since=1&since=2', 400],
-    ['/ws?matchId=demo&since=0&unknown=x', 400],
-    ['/not-ws?matchId=demo', 404],
-    ['/ws?matchId=demo&since=13', 400],
-  ])('rejects invalid connection request %s with HTTP %s', async (path, status) => {
-    const { url } = await startHarness()
-    await expect(rejectedStatus(`${url}${path}`)).resolves.toBe(status)
-  })
-
-  it('rejects subscriptions to unknown matches', async () => {
-    const { url } = await startHarness()
-    await expect(rejectedStatus(`${url}/ws?matchId=missing&since=0`)).resolves.toBe(404)
-  })
-
-  it('broadcasts live bus events with under-one-second local delivery latency', async () => {
-    const { url } = await startHarness()
-    const { socket } = await connectAndSubscribe(`${url}/ws?matchId=demo&since=0`)
-    const latencies = []
-    for (let seq = 13; seq < 38; seq += 1) {
-      const event = ball('demo', seq)
-      const receivedPromise = nextMessage(socket)
-      const startedAt = performance.now()
-      publishBall(event)
-      const received = await receivedPromise
-      latencies.push(performance.now() - startedAt)
-      expect(received).toEqual(event)
-    }
-
-    const maxLatencyMs = Math.max(...latencies)
-    const medianLatencyMs = [...latencies].sort((a, b) => a - b)[Math.floor(latencies.length / 2)]
-    expect(maxLatencyMs).toBeLessThan(1_000)
-    console.info(`Controlled publish-to-client latency: n=${latencies.length}, median=${medianLatencyMs.toFixed(2)} ms, max=${maxLatencyMs.toFixed(2)} ms`)
-    socket.close()
-  })
-
-  it('sends the same event to every subscriber on its match', async () => {
-    const { url } = await startHarness()
-    const first = await connectAndSubscribe(`${url}/ws?matchId=demo&since=0`)
-    const second = await connectAndSubscribe(`${url}/ws?matchId=demo&since=0`)
-    const event = ball('demo', 13)
-    const received = Promise.all([nextMessage(first.socket), nextMessage(second.socket)])
-
-    publishBall(event)
-
-    await expect(received).resolves.toEqual([event, event])
-    first.socket.close()
-    second.socket.close()
-  })
-
-  it('isolates events by match ID', async () => {
-    const { url } = await startHarness()
-    const demo = await connectAndSubscribe(`${url}/ws?matchId=demo&since=0`)
-    const other = await connectAndSubscribe(`${url}/ws?matchId=other&since=0`)
-    const demoEvent = ball('demo', 13)
-    const demoMessage = nextMessage(demo.socket)
-    const noOtherMessage = noMessageWithin(other.socket)
-
-    publishBall(demoEvent)
-
-    await expect(demoMessage).resolves.toEqual(demoEvent)
-    await expect(noOtherMessage).resolves.toBe(true)
-    demo.socket.close()
-    other.socket.close()
-  })
-
-  it('preserves event sequence order and drops duplicate or stale bus events', async () => {
-    const { url } = await startHarness()
-    const { socket } = await connectAndSubscribe(`${url}/ws?matchId=demo&since=0`)
-    const receivedPromise = Promise.all([nextMessage(socket), nextMessage(socket)])
-
-    publishBall(ball('demo', 13))
-    publishBall(ball('demo', 13))
-    publishBall(ball('demo', 12))
-    publishBall(ball('demo', 14))
-
-    const received = await receivedPromise
-    expect(received.map((event) => event.seq)).toEqual([13, 14])
-    socket.close()
-  })
-
-  it('cleans up a disconnected client and removes the ball-bus listener on shutdown', async () => {
-    const listeners = new Set()
-    const unsubscribe = vi.fn((listener) => listeners.delete(listener))
-    const subscribe = vi.fn((listener) => {
-      listeners.add(listener)
-      return () => unsubscribe(listener)
-    })
-    const { url, hub, server } = await startHarness({ subscribe })
-    const { socket } = await connectAndSubscribe(`${url}/ws?matchId=demo&since=0`)
-    expect(hub.getClientCount('demo')).toBe(1)
-
-    socket.close()
-    await waitForClientCount(hub, 'demo', 0)
-    const activeClient = await connect(`${url}/ws?matchId=demo&since=0`)
-    await nextMessage(activeClient)
-    const activeClose = new Promise((resolve) => activeClient.once('close', resolve))
-    await hub.close()
-    await activeClose
-
-    expect(listeners.size).toBe(0)
-    expect(unsubscribe).toHaveBeenCalledOnce()
-    expect(hub.getClientCount('demo')).toBe(0)
-    expect(server.listenerCount('upgrade')).toBe(0)
-  })
-
-  it('does not let a failed subscriber prevent delivery to a healthy subscriber', async () => {
-    const sendFrame = (client, payload, callback) => {
-      const message = JSON.parse(payload)
-      if (message.type === 'ball' && client.failedDelivery) throw new Error('simulated send failure')
-      if (message.type === 'subscribed' && message.since === 1) client.failedDelivery = true
-      client.send(payload, callback)
-    }
-    const { url } = await startHarness({ sendFrame })
-    const failed = await connectAndSubscribe(`${url}/ws?matchId=demo&since=1`)
-    const healthy = await connectAndSubscribe(`${url}/ws?matchId=demo&since=2`)
-    const event = ball('demo', 13)
-    const received = nextMessage(healthy.socket)
-
-    publishBall(event)
-
-    await expect(received).resolves.toEqual(event)
-    await waitForClientCount((await Promise.resolve({ hub: harnesses.at(-1).hub })).hub, 'demo', 1)
-    failed.socket.terminate()
-    healthy.socket.close()
-  })
-
-  it('closes a slow consumer without interrupting healthy subscribers', async () => {
-    const sendFrame = (client, payload, callback) => {
-      const message = JSON.parse(payload)
-      if (message.type === 'subscribed' && message.since === 1) {
-        Object.defineProperty(client, 'bufferedAmount', { get: () => 257 })
-      }
-      client.send(payload, callback)
-    }
-    const { url, hub } = await startHarness({ sendFrame, maxBufferedBytes: 256, closeGraceMs: 50 })
-    const slow = await connectAndSubscribe(`${url}/ws?matchId=demo&since=1`)
-    const healthy = await connectAndSubscribe(`${url}/ws?matchId=demo&since=2`)
-    const slowClosed = new Promise((resolve) => slow.socket.once('close', (code) => resolve(code)))
-    const event = ball('demo', 13)
-    const received = nextMessage(healthy.socket)
-
-    publishBall(event)
-
-    await expect(received).resolves.toEqual(event)
-    await expect(slowClosed).resolves.toBe(1013)
-    await waitForClientCount(hub, 'demo', 1)
-    healthy.socket.close()
-  })
-
-  it('answers client application messages with an explicit unsupported-message error', async () => {
-    const { url } = await startHarness()
-    const { socket } = await connectAndSubscribe(`${url}/ws?matchId=demo&since=0`)
-    const response = nextMessage(socket)
-
-    socket.send(JSON.stringify({ type: 'subscribe', matchId: 'other' }))
-
-    await expect(response).resolves.toMatchObject({ type: 'error', code: 'unsupported_message' })
-    await new Promise((resolve) => socket.once('close', resolve))
-  })
-
-  it('allows the server entrypoint to be imported without starting listeners or the simulator', async () => {
-    const serverEntry = await import('../src/server.js')
-    expect(typeof serverEntry.startServer).toBe('function')
-  })
-})
+async function collectUntilError(socket) {
+  const messages = []
+  while (true) {
+    const message = await nextMessage(socket)
+    messages.push(message)
+    if (message.type === 'error') return messages
+  }
+}

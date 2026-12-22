@@ -1,0 +1,89 @@
+import { describe, expect, it, vi } from 'vitest'
+import { ApiError, createApiClient, createWebSocketUrl } from './api.js'
+import { scorecardFixtures } from '../data/fixtures.js'
+
+function response(body, { ok = true, status = 200, json = true } = {}) {
+  return {
+    ok,
+    status,
+    json: json ? async () => body : async () => { throw new SyntaxError('bad json') },
+  }
+}
+
+function team(id, name, code) { return { id, name, code } }
+function match(id = 'demo') {
+  return { id, status: 'live', currentCycle: 1, lastSeq: 7, teamA: team(1, 'India', 'IND'), teamB: team(2, 'Australia', 'AUS'), scoreboard: null, innings: [] }
+}
+function ball(seq) {
+  return {
+    type: 'ball', matchId: 'demo', seq, cycle: 1, innings: 1, over: 1, ball: seq,
+    batsman: { id: 1, name: 'Batter' }, nonStriker: { id: 2, name: 'Partner' }, bowler: { id: 3, name: 'Bowler' },
+    batRuns: 0, extras: 0, extraType: null, runs: 0, isLegal: true, isWicket: false,
+    totalRuns: 0, totalWickets: 0, legalBalls: seq, committedAt: new Date(1_700_000_000_000 + seq).toISOString(),
+  }
+}
+
+describe('frontend API client', () => {
+  it('calls the health, matches, detail, scorecard, and ordered ball-history contracts', async () => {
+    const fetchImpl = vi.fn()
+      .mockResolvedValueOnce(response({ status: 'ok' }))
+      .mockResolvedValueOnce(response({ matches: [match()] }))
+      .mockResolvedValueOnce(response(match()))
+      .mockResolvedValueOnce(response({ matchId: 'demo', status: 'live', cycle: 1, lastSeq: 6, innings: [] }))
+      .mockResolvedValueOnce(response({ balls: [ball(7)] }))
+    const client = createApiClient({ fetchImpl, baseUrl: '' })
+    const signal = new AbortController().signal
+
+    await client.health({ signal })
+    await expect(client.getMatches()).resolves.toEqual([match()])
+    await client.getMatch('demo')
+    await client.getScorecard('demo')
+    await expect(client.getBalls('demo', 6)).resolves.toEqual([ball(7)])
+
+    expect(fetchImpl.mock.calls.map(([url]) => url)).toEqual([
+      '/api/health', '/api/matches', '/api/matches/demo', '/api/matches/demo/scorecard', '/api/matches/demo/balls?since=6',
+    ])
+    expect(fetchImpl.mock.calls[0][1].signal).toBe(signal)
+  })
+
+  it('rejects malformed and unordered API responses', async () => {
+    const client = createApiClient({ fetchImpl: vi.fn().mockResolvedValue(response({ matches: [{ id: 'demo' }] })) })
+    await expect(client.getMatches()).rejects.toMatchObject({ code: 'invalid_response' })
+    const orderedClient = createApiClient({ fetchImpl: vi.fn().mockResolvedValue(response({ balls: [
+      ball(2),
+      ball(1),
+    ] })) })
+    await expect(orderedClient.getBalls('demo', 0)).rejects.toThrow('strictly ordered')
+  })
+
+  it('preserves HTTP errors, invalid JSON, and backend-unavailable errors', async () => {
+    const missing = createApiClient({ fetchImpl: vi.fn().mockResolvedValue(response({ error: 'Match not found' }, { ok: false, status: 404 })) })
+    await expect(missing.getMatch('missing')).rejects.toMatchObject({ status: 404, message: 'Match not found' })
+
+    const malformed = createApiClient({ fetchImpl: vi.fn().mockResolvedValue(response(null, { json: false })) })
+    await expect(malformed.getMatches()).rejects.toBeInstanceOf(ApiError)
+
+    const unavailable = createApiClient({ fetchImpl: vi.fn().mockRejectedValue(new TypeError('offline')) })
+    await expect(unavailable.getMatches()).rejects.toMatchObject({ code: 'backend_unavailable' })
+  })
+
+  it('builds same-origin development and HTTPS production socket URLs without secrets', () => {
+    expect(createWebSocketUrl({ matchId: 'demo', since: 8, location: { origin: 'http://localhost:5173' }, baseUrl: '' }))
+      .toBe('ws://localhost:5173/ws?matchId=demo&since=8')
+    expect(createWebSocketUrl({ matchId: 'demo', since: 9, location: { origin: 'https://app.example' }, baseUrl: 'https://api.example' }))
+      .toBe('wss://api.example/ws?matchId=demo&since=9')
+  })
+
+  it('uses a configured production API origin without hardcoding a local host', async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(response({ status: 'ok' }))
+    const client = createApiClient({ fetchImpl, baseUrl: 'https://api.krikbuzz.example/' })
+    await client.health()
+    expect(fetchImpl).toHaveBeenCalledWith('https://api.krikbuzz.example/api/health', expect.any(Object))
+  })
+
+  it('accepts the real scorecard contract where cycle is on the response, not each innings row', async () => {
+    const fixture = structuredClone(scorecardFixtures.get('demo'))
+    const client = createApiClient({ fetchImpl: vi.fn().mockResolvedValue(response(fixture)) })
+    await expect(client.getScorecard('demo')).resolves.toEqual(fixture)
+  })
+})

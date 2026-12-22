@@ -1,5 +1,4 @@
 const statusText = {
-  fixture: 'Fixture preview',
   loading: 'Loading',
   empty: 'No matches',
   error: 'Could not load',

@@ -1,0 +1,335 @@
+import { describe, expect, it, vi } from 'vitest'
+import { MatchSyncSession } from './matchSync.js'
+
+function makeMatch(lastSeq = 10, { cycle = 1, number = 2, runs = 10, wickets = 1, legalBalls = 6 } = {}) {
+  const india = { id: 1, name: 'India', code: 'IND' }
+  const australia = { id: 2, name: 'Australia', code: 'AUS' }
+  const current = {
+    id: cycle * 10 + number,
+    cycle,
+    number,
+    status: 'live',
+    battingTeam: australia,
+    bowlingTeam: india,
+    runs,
+    wickets,
+    legalBalls,
+    overs: `${Math.floor(legalBalls / 6)}.${legalBalls % 6}`,
+    runRate: legalBalls ? Number(((runs * 6) / legalBalls).toFixed(2)) : 0,
+    target: 20,
+    result: null,
+  }
+  return {
+    id: 'demo',
+    status: 'live',
+    currentCycle: cycle,
+    lastSeq,
+    teamA: india,
+    teamB: australia,
+    scoreboard: current,
+    innings: [current],
+  }
+}
+
+function makeScorecard(lastSeq = 10, { cycle = 1, number = 2, runs = 10, wickets = 1, legalBalls = 6 } = {}) {
+  const india = { id: 1, name: 'India', code: 'IND' }
+  const australia = { id: 2, name: 'Australia', code: 'AUS' }
+  return {
+    matchId: 'demo',
+    status: 'live',
+    cycle,
+    lastSeq,
+    innings: [{
+      id: cycle * 10 + number,
+      number,
+      status: 'live',
+      battingTeam: australia,
+      bowlingTeam: india,
+      runs,
+      wickets,
+      legalBalls,
+      overs: `${Math.floor(legalBalls / 6)}.${legalBalls % 6}`,
+      runRate: legalBalls ? Number(((runs * 6) / legalBalls).toFixed(2)) : 0,
+      target: 20,
+      result: null,
+      batting: [{ player: { id: 14, name: 'Steve Smith' }, runs: 5, ballsFaced: 4, fours: 1, sixes: 0, dismissals: 0, strikeRate: 125 }],
+      bowling: [{ player: { id: 8, name: 'Jasprit Bumrah' }, overs: '1.0', legalBalls: 6, runsConceded: 8, wickets: 1, economy: 8 }],
+    }],
+  }
+}
+
+function event(seq, values = {}) {
+  const batRuns = values.batRuns ?? 1
+  const extras = values.extras ?? 0
+  return {
+    type: 'ball',
+    matchId: 'demo',
+    seq,
+    cycle: values.cycle ?? 1,
+    innings: values.innings ?? 2,
+    over: values.over ?? 2,
+    ball: values.ball ?? seq,
+    batsman: { id: 14, name: 'Steve Smith' },
+    nonStriker: { id: 13, name: 'Travis Head' },
+    bowler: { id: 8, name: 'Jasprit Bumrah' },
+    batRuns,
+    extras,
+    extraType: values.extraType ?? null,
+    runs: batRuns + extras,
+    isLegal: values.isLegal ?? true,
+    isWicket: values.isWicket ?? false,
+    totalRuns: values.totalRuns ?? 10 + seq - 10,
+    totalWickets: values.totalWickets ?? 1,
+    legalBalls: values.legalBalls ?? 6 + seq - 10,
+    committedAt: new Date(1_700_000_000_000 + seq).toISOString(),
+  }
+}
+
+function deferred() {
+  let resolve
+  let reject
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej })
+  return { promise, resolve, reject }
+}
+
+function createHarness({ match = makeMatch(), scorecard = makeScorecard(), getBalls = async () => [] } = {}) {
+  let latestMatch = match
+  let latestScorecard = scorecard
+  const calls = []
+  const api = {
+    getMatch: vi.fn(async () => structuredClone(latestMatch)),
+    getScorecard: vi.fn(async () => structuredClone(latestScorecard)),
+    getBalls: vi.fn(getBalls),
+  }
+  const connections = []
+  const connectionFactory = (options) => {
+    const connection = {
+      options,
+      started: false,
+      stopped: false,
+      start() { this.started = true },
+      stop() { this.stopped = true },
+      resetCursor(since) { this.since = since },
+      ball: (delivery) => options.onBall(delivery),
+      frame: (message) => options.onMessage(message),
+      state: (state) => options.onStateChange({ state }),
+    }
+    connections.push(connection)
+    calls.push(options.since)
+    return connection
+  }
+  const session = new MatchSyncSession({ matchId: 'demo', api, webSocketUrl: (id, since) => `ws://test/ws?matchId=${id}&since=${since}`, connectionFactory })
+  return {
+    session,
+    api,
+    connections,
+    calls,
+    setSnapshots(nextMatch, nextScorecard) { latestMatch = nextMatch; latestScorecard = nextScorecard },
+  }
+}
+
+async function waitFor(predicate) {
+  for (let index = 0; index < 30; index += 1) {
+    if (predicate()) return
+    await Promise.resolve()
+  }
+  expect(predicate()).toBe(true)
+}
+
+describe('match REST and WebSocket synchronization', () => {
+  it('connects from the lower independent snapshot watermark and applies only newer events to each view', async () => {
+    const harness = createHarness({ match: makeMatch(10, { runs: 12 }), scorecard: makeScorecard(8, { runs: 10 }) })
+    harness.session.start()
+    await waitFor(() => harness.connections.length === 1)
+    expect(harness.calls[0]).toBe(8)
+
+    await harness.connections[0].ball(event(9, { totalRuns: 11, legalBalls: 7 }))
+    await harness.connections[0].ball(event(10, { totalRuns: 12, legalBalls: 8 }))
+    expect(harness.session.getSnapshot().match.scoreboard.runs).toBe(12)
+    expect(harness.session.getSnapshot().scorecard.innings[0].runs).toBe(12)
+
+    await harness.connections[0].ball(event(11, { totalRuns: 13, legalBalls: 9 }))
+    const state = harness.session.getSnapshot()
+    expect(state.match.scoreboard.runs).toBe(13)
+    expect(state.scorecard.innings[0].runs).toBe(13)
+    expect(state.streamCursor).toBe(11)
+    expect(state.matchWatermark).toBe(11)
+    expect(state.scorecardWatermark).toBe(11)
+    harness.session.stop()
+  })
+
+  it('updates authoritative totals and scorecard statistics for wides, no-balls, wickets, and legal-ball notation', async () => {
+    const harness = createHarness()
+    harness.session.start()
+    await waitFor(() => harness.connections.length === 1)
+
+    await harness.connections[0].ball(event(11, { batRuns: 0, extras: 1, extraType: 'wide', isLegal: false, totalRuns: 11, legalBalls: 6 }))
+    await harness.connections[0].ball(event(12, { batRuns: 4, extras: 1, extraType: 'no_ball', isLegal: false, totalRuns: 16, legalBalls: 6 }))
+    await harness.connections[0].ball(event(13, { batRuns: 0, isWicket: true, totalRuns: 16, totalWickets: 2, legalBalls: 7 }))
+
+    const state = harness.session.getSnapshot()
+    const innings = state.scorecard.innings[0]
+    expect(state.match.scoreboard).toMatchObject({ runs: 16, wickets: 2, legalBalls: 7, overs: '1.1', runRate: 13.71 })
+    expect(innings.batting[0]).toMatchObject({ runs: 9, ballsFaced: 6, fours: 2, dismissals: 1, strikeRate: 150 })
+    expect(innings.bowling[0]).toMatchObject({ legalBalls: 7, overs: '1.1', runsConceded: 14, wickets: 2, economy: 12 })
+    harness.session.stop()
+  })
+
+  it('merges initial history and a live delivery arriving while history is pending without duplicates', async () => {
+    const pendingHistory = deferred()
+    const harness = createHarness({ getBalls: () => pendingHistory.promise })
+    harness.session.start()
+    await waitFor(() => harness.connections.length === 1)
+    const live = event(11, { totalRuns: 11, legalBalls: 7 })
+    await harness.connections[0].ball(live)
+    pendingHistory.resolve([live])
+    await waitFor(() => harness.session.getSnapshot().balls.length === 1)
+    expect(harness.session.getSnapshot().balls).toEqual([live])
+    expect(harness.api.getBalls).toHaveBeenCalledWith('demo', 0, expect.objectContaining({ signal: expect.anything() }))
+    harness.session.stop()
+  })
+
+  it('refreshes authoritative snapshots at innings and cycle transitions while preserving the match-wide cursor', async () => {
+    const harness = createHarness()
+    harness.session.start()
+    await waitFor(() => harness.connections.length === 1)
+    harness.setSnapshots(makeMatch(11, { cycle: 2, number: 1, runs: 0, wickets: 0, legalBalls: 0 }), makeScorecard(11, { cycle: 2, number: 1, runs: 0, wickets: 0, legalBalls: 0 }))
+    const transition = event(11, { cycle: 2, innings: 1, batRuns: 0, extras: 0, totalRuns: 0, totalWickets: 0, legalBalls: 0 })
+    await harness.connections[0].ball(transition)
+
+    expect(harness.session.getSnapshot().match.currentCycle).toBe(2)
+    expect(harness.session.getSnapshot().scorecard.cycle).toBe(2)
+    expect(harness.session.getSnapshot().streamCursor).toBe(11)
+    expect(harness.session.getSnapshot().balls).toContainEqual(transition)
+    expect(harness.api.getMatch).toHaveBeenCalledTimes(2)
+    harness.session.stop()
+  })
+
+  it('refreshes at a chase/innings terminal delivery before accepting the next cycle snapshot', async () => {
+    const harness = createHarness({ match: makeMatch(10, { runs: 19 }), scorecard: makeScorecard(10, { runs: 19 }) })
+    harness.session.start()
+    await waitFor(() => harness.connections.length === 1)
+    harness.setSnapshots(makeMatch(11, { cycle: 2, number: 1, runs: 0, wickets: 0, legalBalls: 0 }), makeScorecard(11, { cycle: 2, number: 1, runs: 0, wickets: 0, legalBalls: 0 }))
+    await harness.connections[0].ball(event(11, { batRuns: 1, totalRuns: 20, legalBalls: 11 }))
+
+    expect(harness.session.getSnapshot().match.currentCycle).toBe(2)
+    expect(harness.session.getSnapshot().scorecard.cycle).toBe(2)
+    expect(harness.api.getScorecard).toHaveBeenCalledTimes(2)
+    harness.session.stop()
+  })
+
+  it('accepts a newer authoritative snapshot without letting sync_complete skip a stream event', async () => {
+    const harness = createHarness()
+    harness.session.start()
+    await waitFor(() => harness.connections.length === 1)
+    harness.setSnapshots(makeMatch(11, { runs: 11, legalBalls: 7 }), makeScorecard(11, { runs: 11, legalBalls: 7 }))
+    harness.connections[0].frame({ type: 'sync_complete', matchId: 'demo', lastSeq: 10 })
+    await waitFor(() => harness.session.getSnapshot().matchWatermark === 11)
+    expect(harness.session.getSnapshot().streamCursor).toBe(10)
+
+    await harness.connections[0].ball(event(11, { totalRuns: 11, legalBalls: 7 }))
+    expect(harness.session.getSnapshot().streamCursor).toBe(11)
+    expect(harness.session.getSnapshot().match.scoreboard.runs).toBe(11)
+    harness.session.stop()
+  })
+
+  it('does not let an older REST response replace newer live view watermarks', async () => {
+    const harness = createHarness()
+    harness.session.start()
+    await waitFor(() => harness.connections.length === 1)
+    await harness.connections[0].ball(event(11, { totalRuns: 11, legalBalls: 7 }))
+    const before = harness.session.getSnapshot()
+    harness.setSnapshots(makeMatch(10, { runs: 10 }), makeScorecard(10, { runs: 10 }))
+    await harness.session.refreshSnapshots()
+    const after = harness.session.getSnapshot()
+    expect(after.match.scoreboard.runs).toBe(before.match.scoreboard.runs)
+    expect(after.scorecard.innings[0].runs).toBe(before.scorecard.innings[0].runs)
+    expect(after.matchWatermark).toBe(11)
+    expect(after.scorecardWatermark).toBe(11)
+    harness.session.stop()
+  })
+
+  it('does not roll back newer live state when a manual retry receives stale snapshots', async () => {
+    const harness = createHarness()
+    harness.session.start()
+    await waitFor(() => harness.connections.length === 1)
+    await harness.connections[0].ball(event(11, { totalRuns: 11, legalBalls: 7 }))
+    const currentMatch = harness.session.getSnapshot().match
+    const currentCard = harness.session.getSnapshot().scorecard
+    harness.setSnapshots(makeMatch(10, { runs: 10 }), makeScorecard(10, { runs: 10 }))
+    await harness.session.retry()
+
+    expect(harness.session.getSnapshot().match).toEqual(currentMatch)
+    expect(harness.session.getSnapshot().scorecard).toEqual(currentCard)
+    expect(harness.calls.at(-1)).toBe(11)
+    harness.session.stop()
+  })
+
+  it('keeps the feed empty if historical delivery retrieval fails and stops its connection on cleanup', async () => {
+    const harness = createHarness({ getBalls: async () => { throw new Error('history unavailable') } })
+    harness.session.start()
+    await waitFor(() => harness.connections.length === 1)
+    await waitFor(() => Boolean(harness.session.getSnapshot().historyError))
+    expect(harness.session.getSnapshot().balls).toEqual([])
+    const connection = harness.connections[0]
+    harness.session.stop()
+    expect(connection.stopped).toBe(true)
+    expect(harness.session.getSnapshot().status).toBe('disconnected')
+  })
+
+  it('allows recent history to be retried without restarting or fabricating the live stream', async () => {
+    let calls = 0
+    const recovered = event(10, { totalRuns: 10, legalBalls: 6 })
+    const harness = createHarness({ getBalls: async () => {
+      calls += 1
+      if (calls === 1) throw new Error('temporary history failure')
+      return [recovered]
+    } })
+    harness.session.start()
+    await waitFor(() => harness.connections.length === 1 && Boolean(harness.session.getSnapshot().historyError))
+    await harness.session.retryHistory()
+
+    expect(harness.session.getSnapshot().historyError).toBeNull()
+    expect(harness.session.getSnapshot().balls).toEqual([recovered])
+    expect(harness.connections[0].stopped).toBe(false)
+    harness.session.stop()
+  })
+
+  it('ignores stale callbacks after the match session is stopped', async () => {
+    const harness = createHarness()
+    harness.session.start()
+    await waitFor(() => harness.connections.length === 1)
+    const connection = harness.connections[0]
+    harness.session.stop()
+    await connection.ball(event(11, { totalRuns: 11, legalBalls: 7 }))
+    expect(harness.session.getSnapshot().streamCursor).toBe(10)
+    expect(harness.session.getSnapshot().balls).toEqual([])
+  })
+
+  it('supports StrictMode-style start, cleanup, and start without keeping the old socket active', async () => {
+    const harness = createHarness()
+    harness.session.start()
+    await waitFor(() => harness.connections.length === 1)
+    const first = harness.connections[0]
+    harness.session.stop()
+    harness.session.start()
+    await waitFor(() => harness.connections.length === 2)
+    const second = harness.connections[1]
+
+    expect(first.stopped).toBe(true)
+    expect(second.started).toBe(true)
+    await first.ball(event(11, { totalRuns: 11, legalBalls: 7 }))
+    expect(harness.session.getSnapshot().balls).toEqual([])
+    harness.session.stop()
+  })
+
+  it('rejects malformed delivery payloads without advancing any cursor or view watermark', async () => {
+    const harness = createHarness()
+    harness.session.start()
+    await waitFor(() => harness.connections.length === 1)
+    await expect(harness.connections[0].ball({ ...event(11, { totalRuns: 11, legalBalls: 7 }), runs: 99 })).rejects.toThrow('malformed delivery')
+    expect(harness.session.getSnapshot().streamCursor).toBe(10)
+    expect(harness.session.getSnapshot().matchWatermark).toBe(10)
+    harness.session.stop()
+  })
+})

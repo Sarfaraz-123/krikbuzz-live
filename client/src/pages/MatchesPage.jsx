@@ -1,18 +1,25 @@
-import { ArrowDownRight, CircleHelp } from 'lucide-react'
+import { ArrowDownRight, CircleHelp, RotateCw } from 'lucide-react'
 import { Link } from 'react-router-dom'
 import { MatchCard } from '../components/MatchCard.jsx'
 import { MessagePanel } from '../components/StatusIndicator.jsx'
+import { useMatches } from '../lib/useMatches.js'
 
-export function MatchesPage({ matches, state = 'ready' }) {
+export function MatchesPage({ matches: suppliedMatches, state: suppliedState, error: suppliedError, retry: suppliedRetry } = {}) {
+  const live = useMatches()
+  const matches = suppliedMatches ?? live.matches
+  const state = suppliedState ?? live.state
+  const error = suppliedError ?? live.error
+  const retry = suppliedRetry ?? live.retry
+
   return (
     <main className="page-shell matches-page" id="main-content">
       <div className="page-intro">
         <div>
-          <p className="eyebrow">THE MATCH CENTRE <span>·</span> FIXTURE PREVIEW</p>
+          <p className="eyebrow">THE MATCH CENTRE <span>·</span> LIVE CRICKET</p>
           <h1>Follow every ball.</h1>
           <p className="page-lede">Scores, scorecards and the moments that shape the match.</p>
         </div>
-        <div className="intro-side-note"><span className="intro-number">02</span><span>PHASE<br />2.4 PREVIEW</span></div>
+        <div className="intro-side-note"><span className="intro-number">LIVE</span><span>SEQUENCE<br />SYNCHRONIZED</span></div>
       </div>
 
       <section className="matches-section" aria-labelledby="matches-heading">
@@ -21,27 +28,36 @@ export function MatchesPage({ matches, state = 'ready' }) {
             <p className="eyebrow">ON THE FIELD</p>
             <h2 id="matches-heading">Matches</h2>
           </div>
-          <span className="fixture-note">Fixture data · backend connection not active</span>
+          <span className="fixture-note">Persisted match data · refreshes every 30 seconds</span>
         </div>
         {state === 'loading' && <MessagePanel kind="loading" />}
-        {state === 'error' && <MessagePanel kind="error">Match fixture data could not be shown.</MessagePanel>}
-        {state === 'ready' && matches.length === 0 && <MessagePanel kind="empty">There are no fixture matches to display yet.</MessagePanel>}
+        {state === 'error' && (
+          <MessagePanel kind="error" title="Could not load matches">
+            {error?.message ?? 'The match service is unavailable.'}
+            <button className="inline-retry" type="button" onClick={retry}><RotateCw size={14} aria-hidden="true" /> Retry</button>
+          </MessagePanel>
+        )}
+        {state === 'ready' && matches.length === 0 && <MessagePanel kind="empty">There are no persisted matches to display yet.</MessagePanel>}
         {state === 'ready' && matches.length > 0 && (
-          <div className="match-grid">
-            {matches.map((match) => <MatchCard key={match.id} match={match} />)}
-          </div>
+          <>
+            {error && <p className="stale-list-note" role="status">Refresh failed. Showing the last successful match list. <button type="button" onClick={retry}>Retry</button></p>}
+            <div className="match-grid">
+              {matches.map((match) => <MatchCard key={match.id} match={match} />)}
+            </div>
+          </>
         )}
       </section>
 
-      <section className="preview-note" aria-label="Preview details">
-        <div className="preview-note-icon"><CircleHelp size={19} aria-hidden="true" /></div>
-        <div>
-          <strong>Preview mode</strong>
-          <p>This page uses contract-shaped fixture data. Match results and connection status are not coming from the backend.</p>
-        </div>
-        <Link to="/matches/demo" className="text-link">Open match <ArrowDownRight size={15} aria-hidden="true" /></Link>
-      </section>
+      {state === 'ready' && matches.length > 0 && (
+        <section className="preview-note" aria-label="Live match data">
+          <div className="preview-note-icon"><CircleHelp size={19} aria-hidden="true" /></div>
+          <div>
+            <strong>Live match data</strong>
+            <p>Match cards come from the backend. Open a match for its persisted scorecard and sequence-recovered delivery stream.</p>
+          </div>
+          <Link to={`/matches/${encodeURIComponent(matches[0].id)}`} className="text-link">Open match <ArrowDownRight size={15} aria-hidden="true" /></Link>
+        </section>
+      )}
     </main>
   )
 }
-

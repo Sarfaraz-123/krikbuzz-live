@@ -1,7 +1,12 @@
 import { describeDelivery } from '../lib/cricket.js'
 
 export function DeliveryFeed({ balls }) {
-  const newestFirst = balls.slice(-50).sort((a, b) => b.seq - a.seq)
+  const chronological = balls.slice(-50).sort((a, b) => a.seq - b.seq)
+  const newestFirst = [...chronological].reverse()
+  const latest = chronological.at(-1)
+  const currentOver = latest
+    ? chronological.filter((event) => event.cycle === latest.cycle && event.innings === latest.innings && event.over === latest.over)
+    : []
 
   return (
     <section className="panel delivery-feed" aria-labelledby="delivery-heading">
@@ -13,28 +18,36 @@ export function DeliveryFeed({ balls }) {
         <span className="section-count">Recent deliveries <span>·</span> newest first</span>
       </div>
       {newestFirst.length === 0 ? (
-        <p className="delivery-empty">No delivery history in this fixture.</p>
+        <p className="delivery-empty">No deliveries have been recorded for this match yet.</p>
       ) : (
-        <ol className="delivery-list" aria-live="polite">
-          {newestFirst.map((event) => (
-            <li className={`delivery-item${event.isWicket ? ' delivery-wicket' : ''}`} data-seq={event.seq} key={`${event.matchId}-${event.seq}`}>
-              <span className="delivery-over">{event.over}.{event.ball}</span>
-              <span className="delivery-marker" aria-hidden="true" />
-              <div className="delivery-copy">
-                <div className="delivery-title-row">
-                  <strong>{describeDelivery(event)}</strong>
-                  <span className="delivery-score">{event.totalRuns}/{event.totalWickets}</span>
+        <>
+          <div className="current-over" aria-label={`Current over ${latest.over}`}>
+            <span>Current over <strong>{latest.over}</strong></span>
+            <div className="current-over-balls">
+              {currentOver.map((event) => <span key={`${event.matchId}-${event.seq}`} className={event.isWicket ? 'current-over-wicket' : ''}>{event.extraType === 'wide' ? 'Wd' : event.extraType === 'no_ball' ? 'Nb' : event.runs}{event.isWicket ? ' W' : ''}</span>)}
+            </div>
+          </div>
+          <ol className="delivery-list" aria-live="polite">
+            {newestFirst.map((event) => (
+              <li className={`delivery-item${event.isWicket ? ' delivery-wicket' : ''}`} data-seq={event.seq} key={`${event.matchId}-${event.seq}`}>
+                <span className="delivery-over">{event.over}.{event.ball}</span>
+                <span className="delivery-marker" aria-hidden="true" />
+                <div className="delivery-copy">
+                  <div className="delivery-title-row">
+                    <strong>{describeDelivery(event)}</strong>
+                    <span className="delivery-score">{event.totalRuns}/{event.totalWickets}</span>
+                  </div>
+                  <p>{event.batsman.name} <span>off</span> {event.bowler.name}</p>
+                  {(event.extraType || event.isWicket) && (
+                    <span className={`delivery-tag${event.isWicket ? ' delivery-tag-wicket' : ''}`}>
+                      {event.isWicket ? 'WICKET' : event.extraType === 'wide' ? 'WIDE' : 'NO BALL'}
+                    </span>
+                  )}
                 </div>
-                <p>{event.batsman.name} <span>off</span> {event.bowler.name}</p>
-                {(event.extraType || event.isWicket) && (
-                  <span className={`delivery-tag${event.isWicket ? ' delivery-tag-wicket' : ''}`}>
-                    {event.isWicket ? 'WICKET' : event.extraType === 'wide' ? 'WIDE' : 'NO BALL'}
-                  </span>
-                )}
-              </div>
-            </li>
-          ))}
-        </ol>
+              </li>
+            ))}
+          </ol>
+        </>
       )}
     </section>
   )

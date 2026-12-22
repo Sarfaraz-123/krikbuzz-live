@@ -23,7 +23,7 @@ function TeamScore({ team, innings, active }) {
   )
 }
 
-export function Scoreboard({ match, scorecard }) {
+export function Scoreboard({ match, scorecard, connectionStatus = 'disconnected' }) {
   const current = match.scoreboard
   const chase = chaseSummary(current)
   const inningsByTeam = new Map(scorecard.innings.map((innings) => [innings.battingTeam.id, innings]))
@@ -36,7 +36,7 @@ export function Scoreboard({ match, scorecard }) {
           <p className="eyebrow">MATCH CENTRE <span>·</span> CYCLE {match.currentCycle}</p>
           <h2 id="scoreboard-heading">Live scoreboard</h2>
         </div>
-        <StatusIndicator status={finished ? 'completed' : 'fixture'} label={finished ? undefined : 'Fixture preview'} />
+        <StatusIndicator status={finished ? 'completed' : connectionStatus} />
       </div>
 
       <div className="match-score-layout">

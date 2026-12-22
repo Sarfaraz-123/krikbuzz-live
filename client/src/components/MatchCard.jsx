@@ -14,7 +14,7 @@ export function MatchCard({ match }) {
   return (
     <article className="match-card">
       <div className="match-card-topline">
-        <span className="fixture-tag">Preview fixture</span>
+        <span className="match-cycle">Cycle {match.currentCycle}</span>
         <StatusIndicator status={match.status} compact />
       </div>
       <Link
@@ -44,7 +44,7 @@ export function MatchCard({ match }) {
         </div>
         <div className="match-card-summary">
           <Clock3 size={15} aria-hidden="true" />
-          <span>{summary}</span>
+        <span>{summary}</span>
           <ArrowUpRight className="match-card-arrow" size={18} aria-hidden="true" />
         </div>
       </Link>

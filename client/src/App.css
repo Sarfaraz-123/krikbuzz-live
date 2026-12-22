@@ -148,6 +148,8 @@
 .row-note { display: block; color: var(--muted-light); font-size: 8px; font-weight: 450; }
 .scorecard-note { margin: 11px 0 0; color: var(--muted-light); font-size: 9px; }
 .delivery-list { position: relative; display: grid; gap: 0; margin: 0; padding: 0; list-style: none; }
+.delivery-separator { padding: 8px 0 5px; border-top: 1px solid #dfe9e1; color: var(--green-dark); font-size: 8px; font-weight: 800; letter-spacing: 0.07em; text-transform: uppercase; }
+.delivery-separator span { padding: 0 3px; color: var(--muted-light); }
 .delivery-empty { margin: 0; padding: 19px 2px; border-top: 1px solid #edf1ed; color: var(--muted); font-size: 11px; }
 .current-over { display: flex; align-items: center; gap: 11px; margin-bottom: 2px; padding: 9px 10px; border: 1px solid #e5ede6; border-radius: 7px; background: #f7faf7; color: var(--muted); font-size: 9px; }
 .current-over > span { flex: 0 0 auto; }

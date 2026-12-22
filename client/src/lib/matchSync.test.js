@@ -249,6 +249,92 @@ describe('match REST and WebSocket synchronization', () => {
     harness.session.stop()
   })
 
+  it('accepts a new cycle at the same sequence and rejects a stale prior-cycle snapshot', async () => {
+    const harness = createHarness()
+    harness.session.start()
+    await waitFor(() => harness.connections.length === 1)
+
+    const nextCycle = makeMatch(10, { cycle: 2, number: 1, runs: 0, wickets: 0, legalBalls: 0 })
+    const nextCycleCard = makeScorecard(10, { cycle: 2, number: 1, runs: 0, wickets: 0, legalBalls: 0 })
+    harness.setSnapshots(nextCycle, nextCycleCard)
+    await harness.session.refreshSnapshots()
+    expect(harness.session.getSnapshot().match.currentCycle).toBe(2)
+    expect(harness.session.getSnapshot().scorecard.cycle).toBe(2)
+
+    harness.setSnapshots(makeMatch(11, { cycle: 1, number: 2, runs: 19 }), makeScorecard(11, { cycle: 1, number: 2, runs: 19 }))
+    await harness.session.refreshSnapshots()
+    expect(harness.session.getSnapshot().match.currentCycle).toBe(2)
+    expect(harness.session.getSnapshot().match.scoreboard.runs).toBe(0)
+    expect(harness.session.getSnapshot().scorecard.cycle).toBe(2)
+
+    harness.setSnapshots(makeMatch(9, { cycle: 3, number: 1, runs: 0, wickets: 0, legalBalls: 0 }), makeScorecard(9, { cycle: 3, number: 1, runs: 0, wickets: 0, legalBalls: 0 }))
+    await harness.session.refreshSnapshots()
+    expect(harness.session.getSnapshot().match.currentCycle).toBe(2)
+    expect(harness.session.getSnapshot().match.lastSeq).toBe(10)
+    harness.session.stop()
+  })
+
+  it('retries an initial snapshot pair that straddles a cycle transition', async () => {
+    const harness = createHarness()
+    harness.api.getMatch = vi.fn()
+      .mockResolvedValueOnce(makeMatch(10, { cycle: 2, number: 1, runs: 0, wickets: 0, legalBalls: 0 }))
+      .mockResolvedValueOnce(makeMatch(10, { cycle: 2, number: 1, runs: 0, wickets: 0, legalBalls: 0 }))
+    harness.api.getScorecard = vi.fn()
+      .mockResolvedValueOnce(makeScorecard(10, { cycle: 1, number: 2, runs: 15 }))
+      .mockResolvedValueOnce(makeScorecard(10, { cycle: 2, number: 1, runs: 0, wickets: 0, legalBalls: 0 }))
+
+    harness.session.start()
+    await waitFor(() => harness.connections.length === 1)
+
+    expect(harness.api.getMatch).toHaveBeenCalledTimes(2)
+    expect(harness.api.getScorecard).toHaveBeenCalledTimes(2)
+    expect(harness.session.getSnapshot().match.currentCycle).toBe(2)
+    expect(harness.session.getSnapshot().scorecard.cycle).toBe(2)
+    harness.session.stop()
+  })
+
+  it('loads a completed match result before opening a reconnect stream during the completion pause', async () => {
+    const completedMatch = makeMatch(10, { cycle: 3, number: 2, runs: 101, wickets: 3, legalBalls: 80 })
+    completedMatch.status = 'completed'
+    completedMatch.scoreboard.status = 'completed'
+    completedMatch.scoreboard.result = 'Australia won by 7 wickets'
+    const completedCard = makeScorecard(10, { cycle: 3, number: 2, runs: 101, wickets: 3, legalBalls: 80 })
+    completedCard.status = 'completed'
+    completedCard.innings[0].status = 'completed'
+    completedCard.innings[0].result = 'Australia won by 7 wickets'
+    const harness = createHarness({ match: completedMatch, scorecard: completedCard })
+
+    harness.session.start()
+    await waitFor(() => harness.connections.length === 1)
+
+    expect(harness.session.getSnapshot().match).toMatchObject({ status: 'completed', scoreboard: { result: 'Australia won by 7 wickets' } })
+    expect(harness.session.getSnapshot().scorecard.status).toBe('completed')
+    expect(harness.calls).toEqual([10])
+    harness.session.stop()
+  })
+
+  it('refreshes and exposes the completed result on the terminal live delivery', async () => {
+    const harness = createHarness({ match: makeMatch(10, { runs: 19 }), scorecard: makeScorecard(10, { runs: 19 }) })
+    harness.session.start()
+    await waitFor(() => harness.connections.length === 1)
+    const completedMatch = makeMatch(11, { cycle: 1, number: 2, runs: 20, wickets: 3, legalBalls: 11 })
+    completedMatch.status = 'completed'
+    completedMatch.scoreboard.status = 'completed'
+    completedMatch.scoreboard.result = 'Australia won by 7 wickets'
+    const completedCard = makeScorecard(11, { cycle: 1, number: 2, runs: 20, wickets: 3, legalBalls: 11 })
+    completedCard.status = 'completed'
+    completedCard.innings[0].status = 'completed'
+    completedCard.innings[0].result = 'Australia won by 7 wickets'
+    harness.setSnapshots(completedMatch, completedCard)
+
+    await harness.connections[0].ball(event(11, { batRuns: 1, totalRuns: 20, legalBalls: 11 }))
+
+    expect(harness.session.getSnapshot().match).toMatchObject({ status: 'completed', scoreboard: { result: 'Australia won by 7 wickets' } })
+    expect(harness.session.getSnapshot().scorecard).toMatchObject({ status: 'completed', innings: [{ result: 'Australia won by 7 wickets' }] })
+    expect(harness.session.getSnapshot().streamCursor).toBe(11)
+    harness.session.stop()
+  })
+
   it('does not roll back newer live state when a manual retry receives stale snapshots', async () => {
     const harness = createHarness()
     harness.session.start()

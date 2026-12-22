@@ -107,6 +107,26 @@ describe('match read APIs', () => {
     }))
   })
 
+  it('keeps a completed match on its final innings and exposes the persisted result', async () => {
+    const first = inningsFixture({ cycle: 4, number: 1, battingTeamId: 1, runs: 120, wickets: 5, legalBalls: 120, status: 'completed', result: 'Innings completed' })
+    const second = inningsFixture({ cycle: 4, number: 2, battingTeamId: 2, runs: 101, wickets: 3, legalBalls: 80, target: 121, status: 'completed', result: 'Australia won by 7 wickets' })
+    const match = matchFixture({ status: 'completed', currentCycle: 4, lastSeq: 333 })
+    const tx = {
+      match: { findUnique: vi.fn().mockResolvedValue(match) },
+      innings: { findMany: vi.fn().mockResolvedValue([second, first]) },
+    }
+    const { app } = makeApp(tx)
+
+    const response = await request(app).get('/api/matches/demo')
+
+    expect(response.status).toBe(200)
+    expect(response.body).toMatchObject({
+      status: 'completed', currentCycle: 4, lastSeq: 333,
+      scoreboard: { number: 2, runs: 101, target: 121, status: 'completed', result: 'Australia won by 7 wickets' },
+      innings: [{ number: 1 }, { number: 2, result: 'Australia won by 7 wickets' }],
+    })
+  })
+
   it('builds batting and bowling figures from persisted deliveries', async () => {
     const indiaPlayers = [
       { id: 11, name: 'Batter One', battingOrder: 1, isBowler: false },

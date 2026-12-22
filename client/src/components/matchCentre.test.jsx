@@ -79,12 +79,19 @@ describe('match-centre presentation', () => {
   })
 
   it('starts a new innings and cycle at 0.1 while applying the same formatter to history and stream events', () => {
-    const history = { ...demoBalls[0], seq: 10, cycle: 1, innings: 2, over: 20, ball: 6 }
-    const replay = { ...demoBalls[0], seq: 11, cycle: 2, innings: 1, over: 1, ball: 1 }
-    const live = { ...demoBalls[0], seq: 12, cycle: 2, innings: 2, over: 1, ball: 1 }
+    const history = { ...demoBalls[0], seq: 10, cycle: 1, innings: 2, over: 20, ball: 6, runs: 4, batRuns: 4, extraType: null, isWicket: false }
+    const replay = { ...demoBalls[0], seq: 11, cycle: 2, innings: 1, over: 1, ball: 1, runs: 6, batRuns: 6, extraType: null, isWicket: false }
+    const live = { ...demoBalls[0], seq: 12, cycle: 2, innings: 2, over: 1, ball: 1, runs: 2, batRuns: 2, extraType: null, isWicket: false }
     const html = render(<DeliveryFeed balls={[history, replay, live]} />)
     expect(html).toContain('delivery-over">19.6')
     expect((html.match(/delivery-over">0\.1/g) ?? [])).toHaveLength(2)
+    expect(html).toContain('Cycle 1 <span>·</span> Innings 2')
+    expect(html).toContain('Cycle 2 <span>·</span> Innings 1')
+    expect(html).toContain('Cycle 2 <span>·</span> Innings 2')
+    const currentOver = html.match(/class="current-over-balls">([\s\S]*?)<\/div>/)?.[1]
+    expect(currentOver).toContain('>2</span>')
+    expect(currentOver).not.toContain('>4</span>')
+    expect(currentOver).not.toContain('>6</span>')
   })
 
   it('shows an explicit empty delivery-history state', () => {
@@ -119,8 +126,40 @@ describe('match-centre presentation', () => {
     const scorecard = scorecardFixtures.get('demo-classic')
     const html = render(<Scoreboard match={match} scorecard={scorecard} connectionStatus="connected" />)
     expect(html).toContain('Completed')
+    expect(html).toContain('Final scoreboard')
     expect(html).toContain('India won by 17 runs')
+    expect(html).toContain('168/7')
+    expect(html).toContain('151/10')
     expect(html).not.toContain('Required rate')
+  })
+
+  it('renders a tied match as completed with both final scores', () => {
+    const match = { ...matchDetailFixtures.get('demo-classic'), status: 'completed', scoreboard: {
+      ...matchDetailFixtures.get('demo-classic').scoreboard, result: 'Match tied', runs: 168, wickets: 8,
+    } }
+    const originalScorecard = scorecardFixtures.get('demo-classic')
+    const scorecard = { ...originalScorecard, innings: originalScorecard.innings.map((innings) =>
+      ({ ...innings, runs: 168, wickets: 8 })) }
+    const html = render(<Scoreboard match={match} scorecard={scorecard} connectionStatus="connected" />)
+
+    expect(html).toContain('Completed')
+    expect(html).toContain('Match tied')
+    expect(html).toContain('168/8')
+    expect(html).toContain('168/8')
+  })
+
+  it('does not show a chase target or required rate after an all-out result', () => {
+    const base = matchDetailFixtures.get('demo-classic')
+    const match = { ...base, status: 'completed', scoreboard: {
+      ...base.scoreboard, runs: 100, wickets: 10, legalBalls: 60, overs: '10.0', result: 'India won by 20 runs',
+    } }
+    const html = render(<Scoreboard match={match} scorecard={scorecardFixtures.get('demo-classic')} connectionStatus="connected" />)
+
+    expect(html).toContain('India won by 20 runs')
+    expect(html).not.toContain('Required rate')
+    expect(html).not.toContain('runs needed from')
+    expect(html).not.toContain('>Target</span>')
+    expect(html).not.toContain('Australia batting')
   })
 
   it('renders backend data and a useful invalid route fallback', () => {

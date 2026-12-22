@@ -6,7 +6,18 @@ import { applyDelivery } from './scoring.js'
 import { createInningsState } from './state.js'
 
 const DELIVERY_INTERVAL_MS = 2_000
+const DEFAULT_MATCH_INTERVAL_MS = 2_000
+const MAX_MATCH_INTERVAL_MS = 3_000
 const runners = new Map()
+
+export function readMatchInterval(value = process.env.MATCH_INTERVAL_MS) {
+  if (value === undefined || value === '') return DEFAULT_MATCH_INTERVAL_MS
+  const interval = Number(value)
+  if (!Number.isSafeInteger(interval) || interval < 1_000 || interval > MAX_MATCH_INTERVAL_MS) {
+    throw new RangeError(`MATCH_INTERVAL_MS must be an integer between 1000 and ${MAX_MATCH_INTERVAL_MS}`)
+  }
+  return interval
+}
 
 function pickDelivery() {
   const roll = Math.floor(Math.random() * 100)
@@ -78,24 +89,36 @@ async function beginInnings(tx, { match, cycle, inningsNumber, battingTeamId, bo
   })
 }
 
-function gameOverResult(state, score, match) {
+export function calculateMatchResult(state, score, match) {
+  if (!Number.isSafeInteger(state.target)) throw new TypeError('A completed second innings requires a target')
+  const battingTeam = state.battingTeamId === match.teamAId ? match.teamA : match.teamB
+  const bowlingTeam = state.bowlingTeamId === match.teamAId ? match.teamA : match.teamB
+  const plural = (value, unit) => `${value} ${unit}${value === 1 ? '' : 's'}`
+
   if (state.target != null && score.runs >= state.target) {
-    return `Chasing team won by ${10 - score.wickets} wickets`
+    return `${battingTeam.name} won by ${plural(10 - score.wickets, 'wicket')}`
   }
-  const defendingTeamId = state.bowlingTeamId
-  return `Defending team ${defendingTeamId === match.teamAId ? 'A' : 'B'} won by ${state.target - 1 - score.runs} runs`
+  if (score.runs === state.target - 1) return 'Match tied'
+  return `${bowlingTeam.name} won by ${plural(state.target - 1 - score.runs, 'run')}`
 }
 
-async function persistNextDelivery(matchId) {
+async function persistNextDelivery(matchId, deliveryPicker) {
   const prisma = getPrismaClient()
   return prisma.$transaction(async (tx) => {
     await tx.$queryRaw`SELECT "id" FROM "Match" WHERE "id" = ${matchId} FOR UPDATE`
-    const match = await tx.match.findUnique({ where: { id: matchId } })
+    const match = await tx.match.findUnique({
+      where: { id: matchId },
+      include: {
+        teamA: { select: { id: true, name: true, code: true } },
+        teamB: { select: { id: true, name: true, code: true } },
+      },
+    })
     if (!match) throw new Error(`Match ${matchId} does not exist; seed the demo match first`)
+    if (match.status === 'completed') return { event: null, matchCompleted: true }
     const state = match.simulatorState
     if (!state || !state.inningsId) throw new Error(`Match ${matchId} has no saved simulator state`)
 
-    const delivery = pickDelivery()
+    const delivery = deliveryPicker()
     const score = applyDelivery(state, delivery)
     const nextPlayers = nextBattingState(state, delivery, score)
     const seq = match.lastSeq + 1
@@ -135,12 +158,15 @@ async function persistNextDelivery(matchId) {
       legalBalls: score.legalBalls,
     }
     let currentCycle = state.cycle
+    let matchCompleted = false
+    let matchStatus = 'live'
 
     if (score.inningsComplete) {
-      const result = state.inningsNumber === 2 ? gameOverResult(state, score, match) : 'Innings completed'
+      const completedAt = new Date()
+      const result = state.inningsNumber === 2 ? calculateMatchResult(state, score, match) : 'Innings completed'
       await tx.innings.update({
         where: { id: state.inningsId },
-        data: { status: 'completed', result, completedAt: new Date() },
+        data: { status: 'completed', result, completedAt },
       })
 
       if (state.inningsNumber === 1) {
@@ -153,64 +179,144 @@ async function persistNextDelivery(matchId) {
           target: score.runs + 1,
         })
       } else {
-        currentCycle = state.cycle + 1
-        nextState = await beginInnings(tx, {
-          match,
-          cycle: currentCycle,
-          inningsNumber: 1,
-          battingTeamId: match.teamAId,
-          bowlingTeamId: match.teamBId,
-          target: null,
-        })
+        matchCompleted = true
+        matchStatus = 'completed'
       }
     }
 
     await tx.match.update({
       where: { id: matchId },
-      data: { lastSeq: seq, currentCycle, simulatorState: nextState, status: 'live' },
+      data: { lastSeq: seq, currentCycle, simulatorState: nextState, status: matchStatus },
     })
 
-    return serializeBallEvent(ball, state.inningsNumber)
+    return { event: serializeBallEvent(ball, state.inningsNumber), matchCompleted }
   })
 }
 
-export async function startSimulator(matchId = 'demo') {
-  if (runners.has(matchId)) return false
+async function persistNextCycle(matchId) {
+  const prisma = getPrismaClient()
+  return prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT "id" FROM "Match" WHERE "id" = ${matchId} FOR UPDATE`
+    const match = await tx.match.findUnique({
+      where: { id: matchId },
+      include: {
+        teamA: { select: { id: true, name: true, code: true } },
+        teamB: { select: { id: true, name: true, code: true } },
+      },
+    })
+    if (!match) throw new Error(`Match ${matchId} does not exist; seed the demo match first`)
+    if (match.status !== 'completed') return false
 
-  const runner = { stopped: false, timer: undefined, busy: false, lastCommittedAt: undefined }
+    const cycle = match.currentCycle + 1
+    const simulatorState = await beginInnings(tx, {
+      match,
+      cycle,
+      inningsNumber: 1,
+      battingTeamId: match.teamAId,
+      bowlingTeamId: match.teamBId,
+      target: null,
+    })
+    await tx.match.update({
+      where: { id: matchId },
+      data: { currentCycle: cycle, simulatorState, status: 'live' },
+    })
+    return true
+  })
+}
+
+export async function startSimulator(matchId = 'demo', options = {}) {
+  if (runners.has(matchId)) return false
+  const matchIntervalMs = options.matchIntervalMs ?? readMatchInterval()
+  if (!Number.isSafeInteger(matchIntervalMs) || matchIntervalMs < 1_000 || matchIntervalMs > MAX_MATCH_INTERVAL_MS) {
+    throw new RangeError(`matchIntervalMs must be an integer between 1000 and ${MAX_MATCH_INTERVAL_MS}`)
+  }
+  const deliveryIntervalMs = options.deliveryIntervalMs ?? DELIVERY_INTERVAL_MS
+  if (!Number.isSafeInteger(deliveryIntervalMs) || deliveryIntervalMs < 1) throw new RangeError('deliveryIntervalMs must be a positive integer')
+  const deliveryPicker = options.deliveryPicker ?? pickDelivery
+
+  const runner = { stopped: false, timer: undefined, busy: false, waitingForNextCycle: false, lastCommittedAt: undefined }
   runners.set(matchId, runner)
+  let initialMatch
   try {
-    const match = await getPrismaClient().match.findUnique({ where: { id: matchId } })
-    if (!match?.simulatorState) throw new Error(`Match ${matchId} has no simulator state; run the seed first`)
+    initialMatch = await getPrismaClient().match.findUnique({
+      where: { id: matchId },
+      include: {
+        innings: {
+          where: { number: 2, status: 'completed' },
+          orderBy: { cycle: 'desc' },
+          take: 1,
+          select: { cycle: true, completedAt: true },
+        },
+      },
+    })
+    if (!initialMatch?.simulatorState) throw new Error(`Match ${matchId} has no simulator state; run the seed first`)
   } catch (error) {
     runners.delete(matchId)
     throw error
   }
 
-  const tick = async () => {
+  let tick
+  let beginNextCycle
+
+  beginNextCycle = async () => {
+    if (runner.stopped || runner.busy) return
+    runner.busy = true
+    try {
+      const transitioned = await persistNextCycle(matchId)
+      if (transitioned) {
+        runner.waitingForNextCycle = false
+        runner.lastCommittedAt = undefined
+      } else {
+        runner.waitingForNextCycle = false
+      }
+    } catch (error) {
+      logSafeError(`Simulator ${matchId} cycle start failed`, error)
+    } finally {
+      runner.busy = false
+      if (!runner.stopped) {
+        if (runner.waitingForNextCycle) runner.timer = setTimeout(beginNextCycle, matchIntervalMs)
+        else void tick()
+      }
+    }
+  }
+
+  tick = async () => {
     if (runner.stopped || runner.busy) return
     const startedAt = Date.now()
     runner.busy = true
     try {
-      const ball = await persistNextDelivery(matchId)
-      const committedAt = Date.now()
-      if (runner.lastCommittedAt && committedAt - runner.lastCommittedAt > 3_000) {
-        console.warn(`Simulator ${matchId} delivery gap was ${committedAt - runner.lastCommittedAt}ms`)
+      const result = await persistNextDelivery(matchId, deliveryPicker)
+      if (result.event) {
+        const committedAt = Date.now()
+        if (runner.lastCommittedAt && committedAt - runner.lastCommittedAt > 3_000) {
+          console.warn(`Simulator ${matchId} delivery gap was ${committedAt - runner.lastCommittedAt}ms`)
+        }
+        runner.lastCommittedAt = committedAt
+        publishBall(result.event)
       }
-      runner.lastCommittedAt = committedAt
-      publishBall(ball)
+      runner.waitingForNextCycle = result.matchCompleted
     } catch (error) {
       logSafeError(`Simulator ${matchId} tick failed`, error)
     } finally {
       runner.busy = false
       if (!runner.stopped) {
         const elapsed = Date.now() - startedAt
-        runner.timer = setTimeout(tick, Math.max(0, DELIVERY_INTERVAL_MS - elapsed))
+        const callback = runner.waitingForNextCycle ? beginNextCycle : tick
+        const delay = runner.waitingForNextCycle ? matchIntervalMs : Math.max(0, deliveryIntervalMs - elapsed)
+        runner.timer = setTimeout(callback, delay)
       }
     }
   }
 
-  void tick()
+  const completedInnings = initialMatch.innings?.find((innings) => innings.cycle === initialMatch.currentCycle)
+  if (initialMatch.status === 'completed') {
+    runner.waitingForNextCycle = true
+    const completedAt = completedInnings?.completedAt ? new Date(completedInnings.completedAt).getTime() : Date.now()
+    const remaining = Math.max(0, matchIntervalMs - Math.max(0, Date.now() - completedAt))
+    runner.timer = setTimeout(beginNextCycle, remaining)
+  } else {
+    void tick()
+  }
   return true
 }
 

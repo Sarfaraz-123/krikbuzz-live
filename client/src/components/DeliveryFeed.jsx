@@ -1,4 +1,5 @@
 import { describeDelivery, formatDeliveryNotation } from '../lib/cricket.js'
+import { Fragment } from 'react'
 
 export function DeliveryFeed({ balls }) {
   const chronological = balls.slice(-50).sort((a, b) => a.seq - b.seq)
@@ -28,24 +29,35 @@ export function DeliveryFeed({ balls }) {
             </div>
           </div>
           <ol className="delivery-list" aria-live="polite">
-            {newestFirst.map((event) => (
-              <li className={`delivery-item${event.isWicket ? ' delivery-wicket' : ''}`} data-seq={event.seq} key={`${event.matchId}-${event.seq}`}>
-                <span className="delivery-over">{formatDeliveryNotation(event)}</span>
-                <span className="delivery-marker" aria-hidden="true" />
-                <div className="delivery-copy">
-                  <div className="delivery-title-row">
-                    <strong>{describeDelivery(event)}</strong>
-                    <span className="delivery-score">{event.totalRuns}/{event.totalWickets}</span>
-                  </div>
-                  <p>{event.batsman.name} <span>off</span> {event.bowler.name}</p>
-                  {(event.extraType || event.isWicket) && (
-                    <span className={`delivery-tag${event.isWicket ? ' delivery-tag-wicket' : ''}`}>
-                      {event.isWicket ? 'WICKET' : event.extraType === 'wide' ? 'WIDE' : 'NO BALL'}
-                    </span>
+            {newestFirst.map((event, index) => {
+              const newer = newestFirst[index - 1]
+              const startsSection = !newer || newer.cycle !== event.cycle || newer.innings !== event.innings
+              return (
+                <Fragment key={`${event.matchId}-${event.seq}`}>
+                  {startsSection && (
+                    <li className="delivery-separator" aria-label={`Cycle ${event.cycle}, innings ${event.innings}`}>
+                      Cycle {event.cycle} <span>·</span> Innings {event.innings}
+                    </li>
                   )}
-                </div>
-              </li>
-            ))}
+                  <li className={`delivery-item${event.isWicket ? ' delivery-wicket' : ''}`} data-seq={event.seq}>
+                    <span className="delivery-over">{formatDeliveryNotation(event)}</span>
+                    <span className="delivery-marker" aria-hidden="true" />
+                    <div className="delivery-copy">
+                      <div className="delivery-title-row">
+                        <strong>{describeDelivery(event)}</strong>
+                        <span className="delivery-score">{event.totalRuns}/{event.totalWickets}</span>
+                      </div>
+                      <p>{event.batsman.name} <span>off</span> {event.bowler.name}</p>
+                      {(event.extraType || event.isWicket) && (
+                        <span className={`delivery-tag${event.isWicket ? ' delivery-tag-wicket' : ''}`}>
+                          {event.isWicket ? 'WICKET' : event.extraType === 'wide' ? 'WIDE' : 'NO BALL'}
+                        </span>
+                      )}
+                    </div>
+                  </li>
+                </Fragment>
+              )
+            })}
           </ol>
         </>
       )}

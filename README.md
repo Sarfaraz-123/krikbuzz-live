@@ -20,10 +20,11 @@ The hackathon brief asks for a mobile-first cricket experience that fans can kee
 
 | Status | What is present |
 | --- | --- |
-| Implemented | Backend health, auth, match reads and scorecards; same-server WebSocket broadcasting and ordered replay; simulator; API-backed match listing and detail; sequence-aware score, scorecard, and delivery-feed synchronization; reconnect recovery; responsive UI. |
-| Automated checks | Frontend API and synchronization tests, existing WebSocket client tests, backend suite, client lint, and production build pass. These use controlled frontend transports and mocked Prisma data; they do not verify a full browser-to-Supabase session. |
+| Implemented | Backend health, auth, match reads and scorecards; same-server WebSocket broadcasting and ordered replay; persisted match results and completed-state pause; automatic cycle transition; API-backed match listing and detail; sequence-aware score, scorecard, and delivery-feed synchronization; reconnect recovery; responsive UI. |
+| Automated checks | Frontend: 59 tests across 5 files. Backend: 68 tests across 6 files. Client lint and production build pass. Frontend network tests use controlled transports; backend Prisma data is mocked. These checks do not verify a full browser-to-Supabase session. |
 | Fixtures | Contract-shaped examples remain under `client/src/data/fixtures.js` for tests. The normal app does not fall back to fixtures when the backend is unavailable. |
-| Not yet verified | Manual full-stack browser testing is reserved for Phase 2.6. Long-running simulator uptime, production deployment, multi-instance delivery, real-network one-second delivery, and the hackathon’s 50-client load target have not been verified. |
+| Manual checks reported by the project owner | Live score/scorecard updates, innings transition, chase metrics, WebSocket reconnect, and missed-delivery replay were observed against the running local app. BUG-002’s result interval and cycle transition still need a new manual pass. |
+| Not yet verified | This change has not independently connected to Supabase or a browser. Long-running simulator uptime, production deployment, multi-instance delivery, real-network one-second delivery, and the hackathon’s 50-client load target have not been verified. |
 
 ## Implemented features
 
@@ -37,6 +38,8 @@ The hackathon brief asks for a mobile-first cricket experience that fans can kee
 - The seed creates or updates an admin account, India and Australia, 22 players, and the `demo` match with its initial innings state.
 - The server connects to PostgreSQL through Prisma and starts the in-process `demo` simulator during startup. Each simulator tick stores a ball and updates the innings and match state in a transaction. Delivery sequence numbers increase from the match’s stored `lastSeq`.
 - The simulator targets a two-second interval and begins its first tick immediately. A short local run showed five consecutive persisted balls with gaps of about 2.0–2.1 seconds; this is not a long-duration or load test.
+- When the second innings ends, its transaction stores the result and marks the match completed without advancing the cycle. The match stays completed for `MATCH_INTERVAL_MS` (default 2000 ms, configurable from 1000 to 3000), then the next cycle starts. The result is derived from persisted target, runs, wickets, and team IDs; tied scores are labelled `Match tied`.
+- `lastSeq` is preserved when the next cycle is created. Reconnecting during the completed pause receives the completed REST snapshot; the next cycle’s first ball continues the WebSocket sequence. Match and scorecard snapshots are retried if their cycle values straddle a cycle transition.
 - Error logging records the error type and code without printing the full error message, which could contain connection details.
 
 ## Technology stack
@@ -219,6 +222,7 @@ Copy the root `.env.example` to `server/.env` only if `server/.env` does not alr
 | `DIRECT_URL` | Optional (recommended for migrations) | Prisma CLI connection. Use the direct endpoint if the machine supports IPv6 or the project has Supabase’s IPv4 add-on. On IPv4-only networks, use the session-pooler URL. If unset, Prisma falls back to `DATABASE_URL`, which must then be session mode. |
 | `JWT_SECRET` | Yes | Secret used to sign and verify auth tokens. Choose a long random value and keep it out of Git. |
 | `PORT` | No | HTTP server port; defaults to `3000`. |
+| `MATCH_INTERVAL_MS` | No | Completed-match pause before the next `demo` cycle, in milliseconds. Defaults to `2000`; accepted range is `1000`–`3000` to keep the simulator within the brief’s three-second delivery cadence. |
 | `ADMIN_EMAIL` | For seeding | Email for the seeded admin account. |
 | `ADMIN_PASSWORD` | For seeding | Password for the seeded admin account. It is stored as an Argon2id hash. |
 | `GEMINI_API_KEY` | No | Reserved for a proposed Gemini integration; current source does not read it. |
@@ -299,7 +303,7 @@ The backend defaults to port `3000`. These are the HTTP routes currently registe
 | `GET /api/matches/:id/balls?since=<seq>` | Returns `{ "balls": [...] }` in ascending sequence order, strictly after the non-negative integer `since`. `since` defaults to `0`; an existing match with no later deliveries returns an empty array. Returns `400` for an invalid cursor and `404` for an unknown match. | Public |
 | `POST /api/matches/:id/simulate` | Starts the in-process simulator and returns `202` with `status` and `matchId`; returns `409` if that match’s simulator is already running. | Bearer token with admin role |
 
-The server automatically starts the seeded `demo` simulator on startup, so a request to start `demo` again in that same process returns `409`. Prediction, leaderboard, chat, and Ask the Match endpoints are not implemented.
+The server automatically starts the seeded `demo` simulator on startup, so a request to start `demo` again in that same process returns `409`. After the second innings completes, the API and scorecard expose the completed result for `MATCH_INTERVAL_MS` before the simulator starts the next cycle. The default pause is two seconds; the interval is capped at three seconds to honor the brief’s continuous-demo cadence. Prediction, leaderboard, chat, and Ask the Match endpoints are not implemented.
 
 ### WebSocket delivery stream
 
@@ -392,9 +396,9 @@ From the repository root, run the client checks:
 
 Install backend dependencies before running the client tests; the client test script reuses `server/node_modules/vitest` rather than adding a second Vitest dependency.
 
-The frontend suite passes **49 tests across 5 files** in the current run. It covers API contracts and URL configuration, match UI rendering, cricket formatting, independent snapshot watermarks, delivery updates, extras, history/live overlap and retry, malformed events, stale snapshots, innings/cycle transitions, reconnect protocol behavior, and StrictMode-style session cleanup. REST and WebSocket dependencies use controlled mocks; no frontend test connects to Supabase. The backend suite passes **62 tests across 6 files** in the current run, covering health, auth, match reads, replay/live WebSockets, simulator publication, cleanup, and scoring; Prisma data is mocked while HTTP/WebSocket tests use local sockets.
+The frontend suite passes **59 tests across 5 files** in this run. It covers API contracts, match UI, completed/tied result rendering, cycle separators, independent snapshot watermarks, cycle-straddling snapshot retries, delivery updates, extras, history/live overlap and retry, malformed events, reconnect protocol behavior, and cleanup. REST and WebSocket dependencies use controlled mocks; no frontend test connects to Supabase. The backend suite passes **68 tests across 6 files**, covering health, auth, match reads, replay/live WebSockets, simulator publication, scoring, result calculation, completed-state retention, and automatic cycle transition. Prisma data is mocked while HTTP tests use local sockets.
 
-A controlled 25-message loopback test measured backend `publishBall()` to parsed client-message receipt at median **0.05 ms** and maximum **0.12 ms** in an earlier run. It does not measure database replay time, external network latency, or production performance. The client production build and Oxlint checks pass. Full manual browser-to-backend-to-Supabase testing is reserved for Phase 2.6 and is not claimed here.
+A controlled 25-message loopback test measured backend `publishBall()` to parsed client-message receipt at median **0.05 ms** and maximum **0.12 ms** in an earlier run. It does not measure database replay time, external network latency, or production performance. The client production build and Oxlint checks pass. Full manual browser-to-backend-to-Supabase testing is in progress and is not claimed as independently verified by these automated checks.
 
 From the repository root, start the backend in Terminal 1:
 
@@ -459,9 +463,11 @@ socket.onmessage = ({ data }) => {
 - The match summary list refreshes every 30 seconds and when the browser regains focus. A detail view uses its active socket and refreshes snapshots after sync and innings/cycle boundaries.
 - When recent history retrieval fails but the socket remains available, the view keeps functioning and shows a history warning; it does not invent deliveries.
 - Required run rate uses the simulator’s current 120-legal-ball limit because the match API does not expose an innings quota.
+- A completed demo cycle is retained for the configured inter-match pause (default two seconds) before the next cycle. The backend persists the innings result and completed status; the UI refreshes from that authoritative snapshot.
+- The recent delivery feed keeps up to 50 balls and labels cycle/innings boundaries. Its current-over strip is restricted to the newest cycle and innings.
 - The current scorecard response contains dismissal counts but no dismissal type or definitive did-not-bat field.
 - The schema includes prediction and message models, but their APIs and business logic are not implemented.
-- The frontend-to-backend integration suite uses controlled REST and WebSocket inputs. Manual end-to-end verification against a running backend and Supabase database is still pending for Phase 2.6.
+- The frontend-to-backend integration suite uses controlled REST and WebSocket inputs. The project owner reports earlier manual end-to-end checks passed for live scores, scorecards, reconnect replay, and innings transition; the completed-result pause and next-cycle transition need manual confirmation after BUG-002.
 - The WebSocket route is public and does not authenticate clients or restrict `Origin`; add deployment policy before exposing it beyond the demo.
 - `@google/genai` is present in server dependencies but unused in source. There is no Gemini commentary, Q&A, or moderation implementation.
 - The simulator is in-process. There is no distributed leader election or multi-instance coordination; run one backend instance for the demo.
@@ -482,7 +488,9 @@ socket.onmessage = ({ data }) => {
 3. Open the seeded `/matches/demo`. In browser DevTools Network, confirm the detail, scorecard, and `balls?since=` requests. Confirm the socket URL contains `matchId=demo&since=<lower snapshot cursor>` and the UI moves from connecting to synchronizing to connected.
 4. Let the simulator run. Confirm each new event appears once, in order, with the scoreboard and scorecard figures moving consistently. Observe wides/no-balls retaining the legal-ball notation and the current-over strip retaining repeated ball numbers.
 5. Disconnect the browser network briefly, then restore it. Confirm reconnecting is visible, missed deliveries replay without duplicates, and the stream cursor continues across innings/cycle changes.
-6. Navigate to another route or away from the match, then return. Confirm the previous connection is cleaned up and a new snapshot/socket pair synchronizes.
-7. Compare visible match and scorecard values with the REST response and confirm no status says connected before `sync_complete`.
+6. During the second-innings final delivery, confirm the completed status, both final scores, and winner/margin (or `Match tied`) remain visible for the configured interval. Reconnect in that interval and confirm the completed state loads before the socket syncs.
+7. After the interval, confirm the new cycle starts at first innings with its target and required rate cleared, scorecard/over strip reset, and the first new delivery continues at `lastSeq + 1`. Confirm the recent feed labels cycle and innings boundaries.
+8. Navigate to another route or away from the match, then return. Confirm the previous connection is cleaned up and a new snapshot/socket pair synchronizes.
+9. Compare visible match and scorecard values with the REST response and confirm no status says connected before `sync_complete`.
 
-These checks have not been run as part of Phase 2.5.
+Automated checks cover the lifecycle transitions. The BUG-002 manual steps above remain to be run against the live local Supabase-backed application; no real database or browser verification is claimed for this change.

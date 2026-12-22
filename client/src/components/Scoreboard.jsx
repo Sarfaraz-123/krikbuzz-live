@@ -25,23 +25,23 @@ function TeamScore({ team, innings, active }) {
 
 export function Scoreboard({ match, scorecard, connectionStatus = 'disconnected' }) {
   const current = match.scoreboard
-  const chase = chaseSummary(current)
-  const inningsByTeam = new Map(scorecard.innings.map((innings) => [innings.battingTeam.id, innings]))
   const finished = match.status === 'completed'
+  const chase = finished ? null : chaseSummary(current)
+  const inningsByTeam = new Map(scorecard.innings.map((innings) => [innings.battingTeam.id, innings]))
 
   return (
     <section className="scoreboard panel" aria-labelledby="scoreboard-heading">
       <div className="section-heading scoreboard-heading-row">
         <div>
           <p className="eyebrow">MATCH CENTRE <span>·</span> CYCLE {match.currentCycle}</p>
-          <h2 id="scoreboard-heading">Live scoreboard</h2>
+          <h2 id="scoreboard-heading">{finished ? 'Final scoreboard' : 'Live scoreboard'}</h2>
         </div>
         <StatusIndicator status={finished ? 'completed' : connectionStatus} />
       </div>
 
       <div className="match-score-layout">
         <div className="match-score-main">
-          <p className="innings-label">{current?.number === 2 ? '2nd' : '1st'} innings <span>·</span> {current?.battingTeam.name} batting</p>
+          <p className="innings-label">{current?.number === 2 ? '2nd' : '1st'} innings <span>·</span> {current?.battingTeam.name}{finished ? '' : ' batting'}</p>
           <div className="hero-scoreline">
             <div>
               <span className="hero-team-code">{current?.battingTeam.code ?? '—'}</span>
@@ -50,7 +50,7 @@ export function Scoreboard({ match, scorecard, connectionStatus = 'disconnected'
             <span className="hero-overs">{current?.overs ?? '—'} <span>overs</span></span>
           </div>
           <p className="score-result" aria-live="polite">
-            {finished ? current?.result : chase
+            {finished ? current?.result || 'Match completed' : chase
               ? `${chase.runsRequired} runs needed from ${chase.legalBallsRemaining} legal balls`
               : 'Match in progress'}
           </p>

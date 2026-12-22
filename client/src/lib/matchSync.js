@@ -7,6 +7,22 @@ function validSeq(value) {
   return Number.isSafeInteger(value) && value >= 0
 }
 
+function snapshotIsAtLeast(candidateCycle, candidateSeq, currentCycle, currentSeq) {
+  return currentCycle == null || (candidateCycle >= currentCycle && candidateSeq >= currentSeq)
+}
+
+async function fetchCycleAlignedSnapshots(api, matchId, signal) {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const [match, scorecard] = await Promise.all([
+      api.getMatch(matchId, { signal }),
+      api.getScorecard(matchId, { signal }),
+    ])
+    if (match.id !== matchId || scorecard.matchId !== matchId) throw new Error('The backend returned a different match.')
+    if (match.currentCycle === scorecard.cycle) return { match, scorecard }
+  }
+  throw new Error('The match cycle changed while loading snapshots. Retry synchronization.')
+}
+
 function validDelivery(event, matchId) {
   const person = (value) => value && (typeof value.id === 'string' || Number.isSafeInteger(value.id)) && typeof value.name === 'string'
   return Boolean(event?.type === 'ball' && event.matchId === matchId && validSeq(event.seq) && event.seq > 0 &&
@@ -152,21 +168,17 @@ export class MatchSyncSession {
   async loadInitial(epoch) {
     try {
       const signal = this.abortController.signal
-      const [match, scorecard] = await Promise.all([
-        this.api.getMatch(this.matchId, { signal }),
-        this.api.getScorecard(this.matchId, { signal }),
-      ])
+      const { match, scorecard } = await fetchCycleAlignedSnapshots(this.api, this.matchId, signal)
       if (!this.isCurrent(epoch)) return
-      if (match.id !== this.matchId || scorecard.matchId !== this.matchId) throw new Error('The backend returned a different match.')
       if (!validSeq(match.lastSeq) || !validSeq(scorecard.lastSeq)) throw new Error('A match snapshot has an invalid sequence watermark.')
 
       let nextMatch = this.state.match
       let nextScorecard = this.state.scorecard
-      if (this.matchWatermark === null || match.lastSeq >= this.matchWatermark) {
+      if (snapshotIsAtLeast(match.currentCycle, match.lastSeq, this.state.match?.currentCycle, this.matchWatermark)) {
         nextMatch = match
         this.matchWatermark = match.lastSeq
       }
-      if (this.scorecardWatermark === null || scorecard.lastSeq >= this.scorecardWatermark) {
+      if (snapshotIsAtLeast(scorecard.cycle, scorecard.lastSeq, this.state.scorecard?.cycle, this.scorecardWatermark)) {
         nextScorecard = scorecard
         this.scorecardWatermark = scorecard.lastSeq
       }
@@ -252,18 +264,15 @@ export class MatchSyncSession {
     if (this.refreshPromise) return this.refreshPromise
     const epoch = this.epoch
     const signal = this.abortController.signal
-    const operation = Promise.all([
-      this.api.getMatch(this.matchId, { signal }),
-      this.api.getScorecard(this.matchId, { signal }),
-    ]).then(([match, scorecard]) => {
+    const operation = fetchCycleAlignedSnapshots(this.api, this.matchId, signal).then(({ match, scorecard }) => {
       if (!this.isCurrent(epoch)) return
       let nextMatch = this.state.match
       let nextScorecard = this.state.scorecard
-      if (match.id === this.matchId && match.lastSeq >= this.matchWatermark) {
+      if (snapshotIsAtLeast(match.currentCycle, match.lastSeq, this.state.match?.currentCycle, this.matchWatermark)) {
         nextMatch = match
         this.matchWatermark = match.lastSeq
       }
-      if (scorecard.matchId === this.matchId && scorecard.lastSeq >= this.scorecardWatermark) {
+      if (snapshotIsAtLeast(scorecard.cycle, scorecard.lastSeq, this.state.scorecard?.cycle, this.scorecardWatermark)) {
         nextScorecard = scorecard
         this.scorecardWatermark = scorecard.lastSeq
       }

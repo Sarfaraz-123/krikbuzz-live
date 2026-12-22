@@ -44,7 +44,8 @@ function formatInningsScore(innings, match) {
 
 function currentInningsFor(match) {
   const inCurrentCycle = match.innings.filter((innings) => innings.cycle === match.currentCycle)
-  return inCurrentCycle.find((innings) => innings.status === 'live') ?? inCurrentCycle[0] ?? null
+  return inCurrentCycle.find((innings) => innings.status === 'live') ??
+    [...inCurrentCycle].sort((a, b) => b.number - a.number)[0] ?? null
 }
 
 function formatMatch(match, includeInnings = false) {

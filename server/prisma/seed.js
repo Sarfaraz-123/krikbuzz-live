@@ -1,6 +1,7 @@
 import 'dotenv/config'
 import argon2 from 'argon2'
 import { getPrismaClient, disconnectPrisma } from '../src/db/client.js'
+import { logSafeError } from '../src/logging.js'
 import { createInningsState } from '../src/simulator/state.js'
 
 const teamSeeds = [
@@ -50,6 +51,8 @@ async function seed() {
   requireSeedConfiguration()
   const prisma = getPrismaClient()
   await prisma.$connect()
+  const email = process.env.ADMIN_EMAIL.trim().toLowerCase()
+  const passwordHash = await argon2.hash(process.env.ADMIN_PASSWORD, { type: argon2.argon2id })
 
   await prisma.$transaction(async (tx) => {
     const teams = {}
@@ -70,8 +73,6 @@ async function seed() {
       }
     }
 
-    const email = process.env.ADMIN_EMAIL.trim().toLowerCase()
-    const passwordHash = await argon2.hash(process.env.ADMIN_PASSWORD, { type: argon2.argon2id })
     await tx.user.upsert({
       where: { email },
       create: { email, name: 'Krikbuzz Admin', passwordHash, role: 'admin' },
@@ -114,14 +115,14 @@ async function seed() {
       })
       await tx.match.update({ where: { id: 'demo' }, data: { simulatorState, currentCycle: 1 } })
     }
-  })
+  }, { maxWait: 10_000, timeout: 60_000 })
 
   console.log('Seeded teams, players, demo match, and admin account.')
   await disconnectPrisma()
 }
 
 seed().catch(async (error) => {
-  console.error(error)
+  logSafeError('Database seed failed', error)
   await disconnectPrisma()
   process.exitCode = 1
 })

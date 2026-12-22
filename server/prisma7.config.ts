@@ -9,6 +9,8 @@ export default defineConfig({
     path: "prisma/migrations",
   },
   datasource: {
+    // Supabase direct or session-mode URL for migrations. The application
+    // adapter independently uses DATABASE_URL for its pooled runtime traffic.
     url: process.env["DIRECT_URL"] || process.env["DATABASE_URL"],
   },
 });

@@ -5,7 +5,7 @@ A live cricket match centre built for India AI Open 2026, Round 2.
 ## Day 1 setup
 
 1. Install Node.js 22 LTS and PostgreSQL (or provision a PostgreSQL database).
-2. Copy `.env.example` to `server/.env` and set the pooled runtime `DATABASE_URL`, direct migration `DIRECT_URL`, `JWT_SECRET`, `ADMIN_EMAIL`, and `ADMIN_PASSWORD`. Add the AI provider key locally when needed. Never commit `server/.env`.
+2. In `server/.env`, set the Supabase session-pooler `DATABASE_URL`, `DIRECT_URL`, `JWT_SECRET`, `ADMIN_EMAIL`, and `ADMIN_PASSWORD`. Do not overwrite other local values. `DIRECT_URL` can use the direct endpoint when IPv6 (or Supabase's IPv4 add-on) is available; on IPv4-only networks, use the session-pooler URL for both variables. Use the exact host and username from the Supabase Dashboard Connect dialog, require TLS with `sslmode=require`, and URL-encode reserved characters in the database password. Add the AI provider key locally when needed. Never commit `server/.env`.
 3. Install the client and server dependencies from their directories.
 4. From `server`, run `npm run db:generate`, `npm run db:migrate`, and `npm run seed`.
 5. Start the backend with `npm run dev` in `server`, then the client with `npm run dev` in `client`.
@@ -22,4 +22,4 @@ The server starts one persistent simulator automatically after connecting to the
 
 ## Configuration and known setup dependency
 
-The app requires a reachable PostgreSQL database to run migrations, seed data, or start the simulator. For Neon, use the pooled connection for the running app and a direct connection for Prisma migrations. The repository contains an example environment file, never real credentials. Gemini is the initial AI provider proposal; the app should keep its AI provider interface replaceable.
+The app requires a reachable PostgreSQL database to run migrations, seed data, or start the simulator. It uses Supabase only as the PostgreSQL host; Prisma, the custom match simulator, and the app's own authentication remain in the server. The repository contains an example environment file, never real credentials. Gemini is the initial AI provider proposal; the app should keep its AI provider interface replaceable.

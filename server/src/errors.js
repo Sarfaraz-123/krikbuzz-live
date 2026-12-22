@@ -1,3 +1,5 @@
+import { logSafeError } from './logging.js'
+
 export class HttpError extends Error {
   constructor(status, message, details) {
     super(message)
@@ -18,6 +20,6 @@ export function errorHandler(error, _req, res, _next) {
     return res.status(error.status).json(body)
   }
 
-  console.error(error)
+  logSafeError('Unhandled API error', error)
   return res.status(500).json({ error: 'Internal server error' })
 }

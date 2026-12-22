@@ -1,9 +1,10 @@
 import { getPrismaClient } from '../db/client.js'
+import { logSafeError } from '../logging.js'
 import { publishBall } from '../services/ballBus.js'
 import { applyDelivery } from './scoring.js'
 import { createInningsState } from './state.js'
 
-const DELIVERY_INTERVAL_MS = 2_500
+const DELIVERY_INTERVAL_MS = 2_000
 const runners = new Map()
 
 function pickDelivery() {
@@ -218,7 +219,7 @@ export async function startSimulator(matchId = 'demo') {
       runner.lastCommittedAt = committedAt
       publishBall(ball)
     } catch (error) {
-      console.error(`Simulator ${matchId} tick failed`, error)
+      logSafeError(`Simulator ${matchId} tick failed`, error)
     } finally {
       runner.busy = false
       if (!runner.stopped) {
@@ -228,7 +229,7 @@ export async function startSimulator(matchId = 'demo') {
     }
   }
 
-  runner.timer = setTimeout(tick, DELIVERY_INTERVAL_MS)
+  void tick()
   return true
 }
 

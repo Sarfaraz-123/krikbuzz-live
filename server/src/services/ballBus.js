@@ -1,3 +1,5 @@
+import { logSafeError } from '../logging.js'
+
 const listeners = new Set()
 
 export function subscribeToBalls(listener) {
@@ -10,7 +12,7 @@ export function publishBall(ball) {
     try {
       listener(ball)
     } catch (error) {
-      console.error('Ball listener failed', error)
+      logSafeError('Ball listener failed', error)
     }
   }
 }

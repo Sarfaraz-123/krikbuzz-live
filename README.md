@@ -20,15 +20,16 @@ The hackathon brief asks for a mobile-first cricket experience that fans can kee
 
 | Status | What is present |
 | --- | --- |
-| Implemented | Express health, authentication, match list/detail, scorecard, ball-history, and admin simulator routes; server-side fan/admin roles; a custom simulator that persists sequenced deliveries for `demo`; Prisma schema, initial migration, and idempotent seed. |
-| Verified | The configured Supabase database was migrated and seeded, admin login was checked, and a short simulator run persisted consecutive balls. All 27 automated tests pass. Match and auth HTTP tests use mocked Prisma providers, so the new read APIs have not been integration-tested against the live database. |
-| Present but not connected | The client is the Vite starter screen. `ws` and `@google/genai` are declared dependencies, but the server has no WebSocket transport and no Gemini integration. |
-| Not yet verified | Live database integration for the new read APIs, long-running simulator uptime, public deployment, multi-instance behavior, and the hackathon’s 50-client realtime target. |
+| Implemented | Express health, authentication, match list/detail, scorecard, and ball-history routes; a WebSocket delivery stream on the same HTTP server; server-side fan/admin roles; a persistent sequenced demo simulator; Prisma schema, initial migration, and idempotent seed. |
+| Verified | Supabase was migrated and seeded, admin login and Phase 2.1 match reads were manually checked, and simulator persistence was checked. All 49 automated tests pass. In a controlled loopback test, 25 bus events had 0.09 ms median and 1.33 ms maximum publish-to-client latency; this does not measure database or production network latency. |
+| Present but not connected | The client remains the Vite starter screen. `@google/genai` is declared but unused; there is no Gemini integration. |
+| Not yet verified | Long-running simulator uptime, production deployment, multi-instance delivery, real-network one-second delivery, and the hackathon’s 50-client load target. |
 
 ## Implemented features
 
 - `GET /api/health` returns exactly `{"status":"ok"}`.
 - Public match read APIs return persisted match summaries, current-cycle innings and scoreboard state, batting and bowling figures calculated from persisted deliveries, and sequence-ordered ball history for a `since` cursor.
+- WebSocket clients can subscribe to one match at `/ws?matchId=<id>`. Committed simulator deliveries are broadcast only to subscribers of that match.
 - Signup creates fan accounts with Argon2id password hashes. Login issues JWT bearer tokens. Signup input cannot assign an admin role.
 - The seed creates or updates an admin account, India and Australia, 22 players, and the `demo` match with its initial innings state.
 - The server connects to PostgreSQL through Prisma and starts the in-process `demo` simulator during startup. Each simulator tick stores a ball and updates the innings and match state in a transaction. Delivery sequence numbers increase from the match’s stored `lastSeq`.
@@ -40,14 +41,15 @@ The hackathon brief asks for a mobile-first cricket experience that fans can kee
 | Technology | Purpose and current use |
 | --- | --- |
 | Node.js (ES modules) | Runs the backend and project scripts. Node.js 22 LTS is used for local setup. |
-| Express | Provides the health, auth, and admin simulator HTTP routes. |
+| Express | Provides health, auth, match-read, and admin simulator HTTP routes. |
 | Prisma 7 and `@prisma/adapter-pg` | Defines the PostgreSQL schema, runs migrations, and connects backend queries through the `pg` driver adapter. |
 | Supabase PostgreSQL | Hosted PostgreSQL database only. App authentication remains JWT-based; Supabase Auth and Supabase Realtime are not used. |
 | `argon2`, `jsonwebtoken`, and Zod | Hash passwords, sign and verify bearer tokens, and validate auth request bodies. |
 | React, Vite, and Tailwind CSS | Client scaffold and build tooling. The current page is still the Vite starter and does not call the API. |
 | Vitest and Supertest | Backend unit and HTTP contract tests. |
 | Oxlint | Client lint command. There is no backend lint script. |
-| `ws`, `@google/genai` | Present in server dependencies but not used by current source code. |
+| `ws` | WebSocket delivery transport attached to the existing HTTP server. |
+| `@google/genai` | Present in server dependencies but not used by current source code. |
 
 ## High-level system architecture
 
@@ -56,16 +58,23 @@ flowchart LR
   Browser["React + Vite starter page<br/>not connected to the API"]
 
   subgraph Backend["Node.js backend"]
+    HTTP["Existing Node HTTP server<br/>one port"]
     API["Express HTTP API<br/>health, auth, match reads, admin simulate"]
     Auth["JWT checks<br/>Argon2id password hashes"]
     Simulator["In-process demo simulator"]
-    Bus["In-memory ball listener bus<br/>no WebSocket consumer"]
+    Bus["In-memory ball listener bus"]
+    Hub["Match-scoped WebSocket hub<br/>/ws"]
     Prisma["Prisma 7<br/>PostgreSQL adapter"]
+    Clients["Subscribed WebSocket clients<br/>UI integration pending"]
 
+    HTTP --> API
+    HTTP --> Hub
     API --> Auth
     API --> Prisma
     Simulator --> Prisma
     Simulator --> Bus
+    Bus --> Hub
+    Hub --> Clients
   end
 
   Database[(Supabase PostgreSQL)]
@@ -73,7 +82,7 @@ flowchart LR
   Browser -. "planned API integration" .-> API
 ```
 
-The server’s `ballBus` is an in-process listener set. No current source subscribes a browser or WebSocket server to it, so it is not a realtime client transport. Match read requests use repeatable-read database transactions to keep returned match sequence and innings state consistent with simulator commits.
+The simulator publishes to `ballBus` only after its Prisma transaction resolves. The WebSocket hub subscribes to that bus and sends each event to clients connected for the event’s match. Match read requests use repeatable-read database transactions to keep returned match sequence and innings state consistent with simulator commits.
 
 ## Project structure
 
@@ -122,7 +131,10 @@ The server’s `ballBus` is an in-process listener set. No current source subscr
     │   ├── middleware/auth.js
     │   ├── routes/auth.js
     │   ├── routes/matches.js
+    │   ├── services/ballEvent.js
     │   ├── services/ballBus.js
+    │   ├── services/sequence.js
+    │   ├── services/websocketHub.js
     │   └── simulator/
     │       ├── runner.js
     │       ├── scoring.js
@@ -131,7 +143,9 @@ The server’s `ballBus` is an in-process listener set. No current source subscr
         ├── app.test.js
         ├── logging.test.js
         ├── matches.test.js
-        └── scoring.test.js
+        ├── simulator.test.js
+        ├── scoring.test.js
+        └── websocket.test.js
 ```
 
 Each app has its own `package.json` and lockfile. The root `.env.example` is the only checked-in environment template; `server/.env` is local.
@@ -230,7 +244,53 @@ The backend defaults to port `3000`. These are the HTTP routes currently registe
 | `GET /api/matches/:id/balls?since=<seq>` | Returns `{ "balls": [...] }` in ascending sequence order, strictly after the non-negative integer `since`. `since` defaults to `0`; an existing match with no later deliveries returns an empty array. Returns `400` for an invalid cursor and `404` for an unknown match. | Public |
 | `POST /api/matches/:id/simulate` | Starts the in-process simulator and returns `202` with `status` and `matchId`; returns `409` if that match’s simulator is already running. | Bearer token with admin role |
 
-The server automatically starts the seeded `demo` simulator on startup, so a request to start `demo` again in that same process returns `409`. Prediction, leaderboard, chat, Ask the Match, and WebSocket endpoints are not implemented.
+The server automatically starts the seeded `demo` simulator on startup, so a request to start `demo` again in that same process returns `409`. Prediction, leaderboard, chat, and Ask the Match endpoints are not implemented.
+
+### WebSocket delivery stream
+
+The WebSocket upgrade uses the same HTTP server and port as the HTTP API. Connect with a WebSocket client to:
+
+```text
+ws://localhost:3000/ws?matchId=demo&since=0
+ws://localhost:3000/ws?matchId=demo&since=12
+```
+
+Both `matchId` and `since` are required. For a first connection use `since=0`; reconnect clients should pass their last applied sequence. The cursor must be a non-negative database integer no greater than the match’s current `lastSeq`. The server acknowledges the subscription:
+
+```json
+{"type":"subscribed","matchId":"demo","since":12,"headSeq":25,"replay":"deferred"}
+```
+
+Each committed live delivery is then sent as a `type: "ball"` message using the same serialized fields as the REST ball-history response:
+
+```json
+{
+  "type": "ball",
+  "matchId": "demo",
+  "seq": 26,
+  "cycle": 1,
+  "innings": 1,
+  "over": 5,
+  "ball": 2,
+  "batsman": { "id": 1, "name": "Batter" },
+  "nonStriker": { "id": 2, "name": "Partner" },
+  "bowler": { "id": 3, "name": "Bowler" },
+  "batRuns": 1,
+  "extras": 0,
+  "extraType": null,
+  "runs": 1,
+  "isLegal": true,
+  "isWicket": false,
+  "totalRuns": 41,
+  "totalWickets": 1,
+  "legalBalls": 26,
+  "committedAt": "2026-12-22T12:00:00.000Z"
+}
+```
+
+At this phase, `since` is validated and echoed, but historical deliveries are not replayed. `replay: "deferred"` makes that limitation explicit; only deliveries published after subscription are streamed. Phase 2.3 will add ordered catch-up before live delivery. Text messages from clients are answered with an `unsupported_message` error and the connection is closed.
+
+Invalid connection parameters are rejected before upgrade with HTTP `400`; an unknown match gets `404`; a database lookup failure gets `503`. A cursor ahead of `lastSeq` gets `400`. Duplicate or stale bus sequences are dropped. The server pings clients every 30 seconds, removes disconnected or failed clients, and closes slow clients whose buffered output exceeds 256 KiB. Shutdown removes the bus listener and closes WebSocket clients.
 
 ## Testing
 
@@ -246,7 +306,31 @@ From the repository root, run the client checks:
 (cd client && npm run lint && npm run build)
 ```
 
-The backend tests cover health, auth validation and role behavior, match read API contracts and edge cases, safe error logging, and pure scoring functions. Auth and match route tests use mocked Prisma providers; they do not test a live database. The current test run passed 27 tests across 4 files.
+The backend tests cover health, auth, match read contracts, WebSocket validation and broadcasting, simulator post-commit publication, cleanup, slow/failed subscriber isolation, and scoring. WebSocket tests use real loopback HTTP/WebSocket sockets with a mocked match lookup; the 25-message latency check measured from `publishBall()` to parsed client-message receipt. These tests do not measure database or production network latency. The current test run passed 49 tests across 6 files.
+
+From the repository root, start the backend in Terminal 1:
+
+```bash
+(cd server && npm run dev)
+```
+
+In Terminal 2, connect with the installed Node.js `ws` package:
+
+```bash
+cd server
+node --input-type=module -e 'import WebSocket from "ws"; const socket = new WebSocket("ws://localhost:3000/ws?matchId=demo&since=0"); socket.on("message", (data) => console.log(data.toString())); socket.on("close", () => console.log("WebSocket closed"));'
+```
+
+The first frame reports `replay: "deferred"`; later frames are live ball events. Open the same command in a second terminal to check fan-out. To test another match, replace `demo` with an existing match ID.
+
+In a browser console, the equivalent is:
+
+```js
+const socket = new WebSocket('ws://localhost:3000/ws?matchId=demo&since=0')
+socket.onmessage = ({ data }) => console.log(JSON.parse(data))
+// Close when done:
+socket.close()
+```
 
 ## Security considerations
 
@@ -262,15 +346,16 @@ The backend tests cover health, auth validation and role behavior, match read AP
 - The backend needs a reachable PostgreSQL database, a `JWT_SECRET`, and a seeded `demo` match before it can start successfully.
 - The React page is still the Vite starter screen and is not connected to the backend.
 - The schema includes prediction and message models, but their APIs and business logic are not implemented.
-- The in-memory ball bus has no WebSocket server or browser subscriber. Ordered reconnect replay is not implemented.
-- `ws` and `@google/genai` are present in server dependencies but unused in source. There is no Gemini commentary, Q&A, or moderation implementation.
+- WebSocket delivery is live-only in this phase. The cursor is acknowledged but historical replay and race-free reconnect catch-up are not implemented yet.
+- The WebSocket route is public and does not authenticate clients or restrict `Origin`; add deployment policy before exposing it beyond the demo.
+- `@google/genai` is present in server dependencies but unused in source. There is no Gemini commentary, Q&A, or moderation implementation.
 - The simulator is in-process. There is no distributed leader election or multi-instance coordination; run one backend instance for the demo.
 - The short local simulator check does not establish long-run timing, production availability, or 50-client fan-out performance.
 
 ## Upcoming development roadmap
 
-1. Replace the starter page with the mobile-first match UI and connect it to the implemented match read endpoints.
-2. Implement WebSocket fan-out and ordered reconnect replay using the existing sequence-based ball-history API.
+1. Implement ordered reconnect replay before switching a reconnected client to live WebSocket delivery.
+2. Replace the starter page with the mobile-first match UI and connect it to match, scorecard, ball-history, and live delivery APIs.
 3. Implement predictions, settlement, and leaderboard behavior.
 4. Add match chat, rate limiting, and moderation.
 5. Integrate grounded AI commentary and Ask the Match using stored match data; keep AI work off the scoring path.

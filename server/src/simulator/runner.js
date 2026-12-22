@@ -1,6 +1,7 @@
 import { getPrismaClient } from '../db/client.js'
 import { logSafeError } from '../logging.js'
 import { publishBall } from '../services/ballBus.js'
+import { serializeBallEvent } from '../services/ballEvent.js'
 import { applyDelivery } from './scoring.js'
 import { createInningsState } from './state.js'
 
@@ -118,7 +119,7 @@ async function persistNextDelivery(matchId) {
         inningsWickets: score.wickets,
         legalBalls: score.legalBalls,
       },
-      include: { striker: true, bowler: true },
+      include: { striker: true, nonStriker: true, bowler: true },
     })
 
     await tx.innings.update({
@@ -169,27 +170,7 @@ async function persistNextDelivery(matchId) {
       data: { lastSeq: seq, currentCycle, simulatorState: nextState, status: 'live' },
     })
 
-    return {
-      type: 'ball',
-      matchId,
-      seq,
-      innings: state.inningsNumber,
-      cycle: state.cycle,
-      over: score.overNumber,
-      ball: score.ballNumber,
-      batsman: ball.striker.name,
-      bowler: ball.bowler.name,
-      batRuns: delivery.batRuns,
-      extras: delivery.extras,
-      extraType: delivery.extraType ?? null,
-      runs: score.teamRuns,
-      isLegal: delivery.isLegal,
-      isWicket: delivery.isWicket,
-      totalRuns: score.runs,
-      totalWickets: score.wickets,
-      legalBalls: score.legalBalls,
-      committedAt: ball.createdAt.toISOString(),
-    }
+    return serializeBallEvent(ball, state.inningsNumber)
   })
 }
 

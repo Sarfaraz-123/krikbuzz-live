@@ -2,6 +2,8 @@ import { Router } from 'express'
 import { requireAuth, requireRole } from '../middleware/auth.js'
 import { asyncHandler, HttpError } from '../errors.js'
 import { startSimulator } from '../simulator/runner.js'
+import { serializeBallEvent } from '../services/ballEvent.js'
+import { parseSequence } from '../services/sequence.js'
 
 const teamSelection = { id: true, name: true, code: true }
 
@@ -69,40 +71,10 @@ function formatMatch(match, includeInnings = false) {
 
 function parseSince(value) {
   if (value === undefined) return 0
-  if (typeof value !== 'string' || !/^(0|[1-9]\d*)$/.test(value)) {
+  try {
+    return parseSequence(value)
+  } catch {
     throw new HttpError(400, 'since must be a non-negative integer')
-  }
-
-  const since = Number(value)
-  // Prisma's Int fields map to PostgreSQL int4.
-  if (!Number.isSafeInteger(since) || since > 2_147_483_647) {
-    throw new HttpError(400, 'since must be a non-negative integer')
-  }
-  return since
-}
-
-function formatBall(ball) {
-  return {
-    type: 'ball',
-    matchId: ball.matchId,
-    seq: ball.seq,
-    cycle: ball.cycle,
-    innings: ball.innings.number,
-    over: ball.overNumber,
-    ball: ball.ballNumber,
-    batsman: { id: ball.striker.id, name: ball.striker.name },
-    nonStriker: { id: ball.nonStriker.id, name: ball.nonStriker.name },
-    bowler: { id: ball.bowler.id, name: ball.bowler.name },
-    batRuns: ball.batRuns,
-    extras: ball.extras,
-    extraType: ball.extraType,
-    runs: ball.batRuns + ball.extras,
-    isLegal: ball.isLegal,
-    isWicket: ball.isWicket,
-    totalRuns: ball.inningsRuns,
-    totalWickets: ball.inningsWickets,
-    legalBalls: ball.legalBalls,
-    committedAt: ball.createdAt.toISOString(),
   }
 }
 
@@ -253,7 +225,7 @@ export function createMatchRouter({ prismaProvider, simulatorStarter = startSimu
         },
       })
     })
-    return res.json({ balls: balls.map(formatBall) })
+    return res.json({ balls: balls.map((ball) => serializeBallEvent(ball)) })
   }))
 
   router.get('/:id', asyncHandler(async (req, res) => {

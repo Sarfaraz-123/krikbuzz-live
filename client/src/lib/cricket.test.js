@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { ballHistoryFixture, matchDetailFixtures, matchListFixture, scorecardFixtures } from '../data/fixtures.js'
-import { chaseSummary, describeDelivery, formatOvers } from './cricket.js'
+import { chaseSummary, describeDelivery, formatDeliveryNotation, formatOvers } from './cricket.js'
 
 describe('cricket presentation helpers', () => {
   it('keeps match, scorecard, and delivery fixtures aligned with the backend response contracts', () => {
@@ -43,6 +43,15 @@ describe('cricket presentation helpers', () => {
     expect(formatOvers(-1)).toBe('—')
   })
 
+  it('converts one-based backend over numbers to standard zero-based delivery notation', () => {
+    expect(formatDeliveryNotation({ over: 1, ball: 1 })).toBe('0.1')
+    expect(formatDeliveryNotation({ over: 1, ball: 6 })).toBe('0.6')
+    expect(formatDeliveryNotation({ over: 2, ball: 1 })).toBe('1.1')
+    expect(formatDeliveryNotation({ over: 20, ball: 6 })).toBe('19.6')
+    expect(formatDeliveryNotation({ over: 0, ball: 1 })).toBe('—')
+    expect(formatDeliveryNotation({ over: 1, ball: 7 })).toBe('—')
+  })
+
   it('calculates chase requirements using legal balls and the simulator 20-over limit', () => {
     const chase = chaseSummary(matchDetailFixtures.get('demo').scoreboard)
     expect(chase).toEqual({ runsRequired: 27, legalBallsRemaining: 21, requiredRunRate: 7.71 })
@@ -72,6 +81,17 @@ describe('cricket presentation helpers', () => {
     expect(followingLegalBall.legalBalls).toBe(noBall.legalBalls + 1)
     expect(wide.isLegal).toBe(false)
     expect(followingLegalBallAfterWide.legalBalls).toBe(wide.legalBalls + 1)
+    expect(formatDeliveryNotation(noBall)).toBe(formatDeliveryNotation(followingLegalBall))
+    expect(formatDeliveryNotation(wide)).toBe(formatDeliveryNotation(followingLegalBallAfterWide))
+  })
+
+  it('resets delivery notation for each new innings and simulator cycle', () => {
+    const transitionEvents = [
+      { cycle: 1, innings: 2, over: 20, ball: 6 },
+      { cycle: 2, innings: 1, over: 1, ball: 1 },
+      { cycle: 2, innings: 2, over: 1, ball: 1 },
+    ]
+    expect(transitionEvents.map(formatDeliveryNotation)).toEqual(['19.6', '0.1', '0.1'])
   })
 })
 

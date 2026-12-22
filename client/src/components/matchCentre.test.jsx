@@ -63,6 +63,30 @@ describe('match-centre presentation', () => {
     expect(html).toContain('data-seq="141"')
   })
 
+  it('displays cricket delivery notation while keeping the current-over heading ordinal', () => {
+    const deliveries = [
+      { ...demoBalls[0], seq: 1, cycle: 1, innings: 1, over: 1, ball: 1 },
+      { ...demoBalls[0], seq: 6, cycle: 1, innings: 1, over: 1, ball: 6 },
+      { ...demoBalls[0], seq: 7, cycle: 1, innings: 1, over: 2, ball: 1 },
+      { ...demoBalls[0], seq: 120, cycle: 1, innings: 2, over: 20, ball: 6 },
+    ]
+    const html = render(<DeliveryFeed balls={deliveries} />)
+    expect(html).toContain('Current over <strong>20</strong>')
+    expect(html).toContain('delivery-over">0.1')
+    expect(html).toContain('delivery-over">0.6')
+    expect(html).toContain('delivery-over">1.1')
+    expect(html).toContain('delivery-over">19.6')
+  })
+
+  it('starts a new innings and cycle at 0.1 while applying the same formatter to history and stream events', () => {
+    const history = { ...demoBalls[0], seq: 10, cycle: 1, innings: 2, over: 20, ball: 6 }
+    const replay = { ...demoBalls[0], seq: 11, cycle: 2, innings: 1, over: 1, ball: 1 }
+    const live = { ...demoBalls[0], seq: 12, cycle: 2, innings: 2, over: 1, ball: 1 }
+    const html = render(<DeliveryFeed balls={[history, replay, live]} />)
+    expect(html).toContain('delivery-over">19.6')
+    expect((html.match(/delivery-over">0\.1/g) ?? [])).toHaveLength(2)
+  })
+
   it('shows an explicit empty delivery-history state', () => {
     expect(render(<DeliveryFeed balls={[]} />)).toContain('No deliveries have been recorded for this match yet.')
   })

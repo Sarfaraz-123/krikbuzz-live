@@ -5,6 +5,11 @@ export function formatOvers(legalBalls) {
   return `${Math.floor(legalBalls / 6)}.${legalBalls % 6}`
 }
 
+export function formatDeliveryNotation(event) {
+  if (!Number.isSafeInteger(event?.over) || event.over < 1 || !Number.isSafeInteger(event?.ball) || event.ball < 1 || event.ball > 6) return '—'
+  return `${event.over - 1}.${event.ball}`
+}
+
 export function chaseSummary(innings, legalBallLimit = SIMULATOR_INNINGS_LEGAL_BALL_LIMIT) {
   if (!innings || innings.status !== 'live' || !Number.isInteger(innings.target)) return null
   const runsRequired = Math.max(0, innings.target - innings.runs)

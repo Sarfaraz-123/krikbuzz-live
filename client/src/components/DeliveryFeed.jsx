@@ -1,4 +1,4 @@
-import { describeDelivery } from '../lib/cricket.js'
+import { describeDelivery, formatDeliveryNotation } from '../lib/cricket.js'
 
 export function DeliveryFeed({ balls }) {
   const chronological = balls.slice(-50).sort((a, b) => a.seq - b.seq)
@@ -30,7 +30,7 @@ export function DeliveryFeed({ balls }) {
           <ol className="delivery-list" aria-live="polite">
             {newestFirst.map((event) => (
               <li className={`delivery-item${event.isWicket ? ' delivery-wicket' : ''}`} data-seq={event.seq} key={`${event.matchId}-${event.seq}`}>
-                <span className="delivery-over">{event.over}.{event.ball}</span>
+                <span className="delivery-over">{formatDeliveryNotation(event)}</span>
                 <span className="delivery-marker" aria-hidden="true" />
                 <div className="delivery-copy">
                   <div className="delivery-title-row">

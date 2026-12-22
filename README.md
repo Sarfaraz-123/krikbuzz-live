@@ -106,6 +106,8 @@ The client has `/matches` and `/matches/:id`. `MatchCard`, `Scoreboard`, `Scorec
 
 `src/lib/api.js` centralizes cancellable Fetch requests and validates the response shapes. `src/lib/matchSync.js` coordinates the REST snapshots, bounded history, and live events. `src/lib/matchConnection.js` owns the socket protocol, contiguous stream cursor, duplicate/gap handling, and bounded jittered reconnects. The delivery feed renders at most the newest 50 deliveries. The current-over strip uses backend over/ball fields, including repeated ball numbers for wides and no-balls. Required run rate uses legal balls and the simulator’s 120-ball innings limit; that limit is not returned by the API. Scorecard responses include dismissal counts but no dismissal type or definitive did-not-bat flag, so the UI does not invent either.
 
+The backend event `over` is a one-based over counter, and `ball` is derived from legal balls, so illegal deliveries repeat the current ball number. The feed displays standard cricket notation as `(over - 1).ball`; the separate “Current over” heading remains ordinal.
+
 Initial detail and scorecard requests may represent different commits. The client records their independent `lastSeq` values and starts the socket from the lower cursor. The stream replays every later delivery in order; each view applies an event only when its own watermark is older, so replay does not double-count state already represented by a newer snapshot. The ball-history response is merged into the commentary feed by `(matchId, seq)` and never changes score totals. If an event crosses an innings/cycle boundary or reaches an innings terminal condition, the client coalesces an authoritative snapshot refresh before applying further events. Older responses are ignored per view. `sync_complete.lastSeq` is verified by `MatchConnection`; it never advances a cursor by itself.
 
 ## Project structure
@@ -348,6 +350,8 @@ Every delivery is sent as a `type: "ball"` message using the same serializer as 
   "committedAt": "2026-12-22T12:00:00.000Z"
 }
 ```
+
+The serialized `over` field is one-based. The frontend displays it as `(over - 1).ball`, while leaving the ordinal “Current over” heading unchanged. `ball` is based on legal deliveries, so a wide or no-ball repeats that number.
 
 The subscription boundary closes the setup race: events committed before the high-water snapshot are in history; events committed after it are buffered because the socket is already registered. Duplicate overlap is removed by sequence. The hub does not skip gaps: a missing historical or live sequence produces a `sequence_gap` error and closes that connection with code `1011`, allowing the client to retry from its last processed cursor. Client text messages receive an `unsupported_message` error and close with code `1008`.
 

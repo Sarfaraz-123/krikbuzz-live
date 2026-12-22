@@ -34,6 +34,8 @@ By default Vite proxies `/api` and `/ws` to `http://127.0.0.1:3000`. Set `KRIKBU
 
 The detail and scorecard endpoints can have different sequence watermarks. The socket starts from the lower watermark so replay covers both snapshots. Events update only views whose watermark is older than the event; REST history populates the commentary feed but does not affect totals. Inns/cycle transitions and terminal innings deliveries trigger an authoritative refresh. The feed merges by match ID and sequence and renders at most 50 events.
 
+Backend delivery events carry a one-based `over` plus a legal-ball-derived `ball`. The feed uses the shared formatter to display `(over - 1).ball` (for example, backend `over: 20, ball: 6` displays `19.6`). The “Current over” heading keeps the one-based ordinal, and illegal deliveries retain the backend’s repeated ball number.
+
 The main application never falls back to test fixtures when the service is unavailable. Contract-shaped fixtures remain under `src/data/fixtures.js` for component tests.
 
 ## Checks

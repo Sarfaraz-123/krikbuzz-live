@@ -20,14 +20,15 @@ The hackathon brief asks for a mobile-first cricket experience that fans can kee
 
 | Status | What is present |
 | --- | --- |
-| Implemented and locally verified | Express health and authentication routes; server-side fan/admin roles; a custom simulator that persists sequenced deliveries for `demo`; Prisma schema, initial migration, and idempotent seed. The configured Supabase database was migrated and seeded, admin login was checked, and a short simulator run persisted consecutive balls. |
-| Automated tests | 13 tests cover the exact health response, auth validation and role checks, delivery scoring, prediction bucket scoring, and safe error logging. API auth tests use mocked Prisma providers; they are not database integration tests. |
+| Implemented | Express health, authentication, match list/detail, scorecard, ball-history, and admin simulator routes; server-side fan/admin roles; a custom simulator that persists sequenced deliveries for `demo`; Prisma schema, initial migration, and idempotent seed. |
+| Verified | The configured Supabase database was migrated and seeded, admin login was checked, and a short simulator run persisted consecutive balls. All 27 automated tests pass. Match and auth HTTP tests use mocked Prisma providers, so the new read APIs have not been integration-tested against the live database. |
 | Present but not connected | The client is the Vite starter screen. `ws` and `@google/genai` are declared dependencies, but the server has no WebSocket transport and no Gemini integration. |
-| Not yet verified | Long-running simulator uptime, public deployment, multi-instance behavior, and the hackathon’s 50-client realtime target. |
+| Not yet verified | Live database integration for the new read APIs, long-running simulator uptime, public deployment, multi-instance behavior, and the hackathon’s 50-client realtime target. |
 
 ## Implemented features
 
 - `GET /api/health` returns exactly `{"status":"ok"}`.
+- Public match read APIs return persisted match summaries, current-cycle innings and scoreboard state, batting and bowling figures calculated from persisted deliveries, and sequence-ordered ball history for a `since` cursor.
 - Signup creates fan accounts with Argon2id password hashes. Login issues JWT bearer tokens. Signup input cannot assign an admin role.
 - The seed creates or updates an admin account, India and Australia, 22 players, and the `demo` match with its initial innings state.
 - The server connects to PostgreSQL through Prisma and starts the in-process `demo` simulator during startup. Each simulator tick stores a ball and updates the innings and match state in a transaction. Delivery sequence numbers increase from the match’s stored `lastSeq`.
@@ -55,7 +56,7 @@ flowchart LR
   Browser["React + Vite starter page<br/>not connected to the API"]
 
   subgraph Backend["Node.js backend"]
-    API["Express HTTP API<br/>health, auth, admin simulate"]
+    API["Express HTTP API<br/>health, auth, match reads, admin simulate"]
     Auth["JWT checks<br/>Argon2id password hashes"]
     Simulator["In-process demo simulator"]
     Bus["In-memory ball listener bus<br/>no WebSocket consumer"]
@@ -72,7 +73,7 @@ flowchart LR
   Browser -. "planned API integration" .-> API
 ```
 
-The server’s `ballBus` is an in-process listener set. No current source subscribes a browser or WebSocket server to it, so it is not a realtime client transport.
+The server’s `ballBus` is an in-process listener set. No current source subscribes a browser or WebSocket server to it, so it is not a realtime client transport. Match read requests use repeatable-read database transactions to keep returned match sequence and innings state consistent with simulator commits.
 
 ## Project structure
 
@@ -129,6 +130,7 @@ The server’s `ballBus` is an in-process listener set. No current source subscr
     └── tests/
         ├── app.test.js
         ├── logging.test.js
+        ├── matches.test.js
         └── scoring.test.js
 ```
 
@@ -222,9 +224,13 @@ The backend defaults to port `3000`. These are the HTTP routes currently registe
 | `GET /api/health` | Health check. Exact response: `{"status":"ok"}`. | Public |
 | `POST /api/auth/signup` | Fields: `email`, `password`, and `name`. Creates a fan account and returns a token plus `id`, `name`, and `role`; does not return the password hash. | Public |
 | `POST /api/auth/login` | Fields: `email` and `password`. Returns a JWT plus `id`, `name`, and `role` on success. | Public |
+| `GET /api/matches` | Returns `{ "matches": [...] }` with persisted match/team summaries, the current-cycle scoreboard when an innings exists, and each match’s `lastSeq`. | Public |
+| `GET /api/matches/:id` | Returns match metadata, teams, current-cycle innings, the current scoreboard, and `lastSeq`. Returns `404` if the match does not exist. | Public |
+| `GET /api/matches/:id/scorecard` | Returns match status, current cycle, `lastSeq`, innings and batting/bowling figures aggregated from persisted deliveries. Returns `404` if the match does not exist. | Public |
+| `GET /api/matches/:id/balls?since=<seq>` | Returns `{ "balls": [...] }` in ascending sequence order, strictly after the non-negative integer `since`. `since` defaults to `0`; an existing match with no later deliveries returns an empty array. Returns `400` for an invalid cursor and `404` for an unknown match. | Public |
 | `POST /api/matches/:id/simulate` | Starts the in-process simulator and returns `202` with `status` and `matchId`; returns `409` if that match’s simulator is already running. | Bearer token with admin role |
 
-The server automatically starts the seeded `demo` simulator on startup, so a request to start `demo` again in that same process returns `409`. There are currently no match-list, scoreboard, ball-history, prediction, leaderboard, chat, Ask the Match, or WebSocket endpoints.
+The server automatically starts the seeded `demo` simulator on startup, so a request to start `demo` again in that same process returns `409`. Prediction, leaderboard, chat, Ask the Match, and WebSocket endpoints are not implemented.
 
 ## Testing
 
@@ -240,7 +246,7 @@ From the repository root, run the client checks:
 (cd client && npm run lint && npm run build)
 ```
 
-The backend tests cover health, auth validation and role behavior, safe error logging, and pure scoring functions. The auth tests use mocked Prisma providers; they do not test a live database. The current checked test run passed 13 tests across 3 files.
+The backend tests cover health, auth validation and role behavior, match read API contracts and edge cases, safe error logging, and pure scoring functions. Auth and match route tests use mocked Prisma providers; they do not test a live database. The current test run passed 27 tests across 4 files.
 
 ## Security considerations
 
@@ -263,8 +269,8 @@ The backend tests cover health, auth validation and role behavior, safe error lo
 
 ## Upcoming development roadmap
 
-1. Replace the starter page with the mobile-first match UI and connect it to backend read endpoints.
-2. Add match, scorecard, and ball-history APIs, then implement the live transport and ordered reconnect replay.
+1. Replace the starter page with the mobile-first match UI and connect it to the implemented match read endpoints.
+2. Implement WebSocket fan-out and ordered reconnect replay using the existing sequence-based ball-history API.
 3. Implement predictions, settlement, and leaderboard behavior.
 4. Add match chat, rate limiting, and moderation.
 5. Integrate grounded AI commentary and Ask the Match using stored match data; keep AI work off the scoring path.

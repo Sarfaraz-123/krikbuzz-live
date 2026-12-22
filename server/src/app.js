@@ -1,7 +1,7 @@
 import express from 'express'
 import cors from 'cors'
 import { getPrismaClient } from './db/client.js'
-import { errorHandler } from './errors.js'
+import { errorHandler, HttpError } from './errors.js'
 import { createAuthRouter } from './routes/auth.js'
 import { createMatchRouter } from './routes/matches.js'
 
@@ -16,7 +16,7 @@ export function createApp({ prismaProvider = getPrismaClient, simulatorStarter }
   app.use('/api/matches', createMatchRouter({ prismaProvider, simulatorStarter }))
   app.use((_req, _res, next) => next(Object.assign(new Error('Not found'), { status: 404 })))
   app.use((error, req, res, next) => {
-    if (error.status === 404) return res.status(404).json({ error: 'Not found' })
+    if (error.status === 404 && !(error instanceof HttpError)) return res.status(404).json({ error: 'Not found' })
     return errorHandler(error, req, res, next)
   })
 

@@ -95,6 +95,7 @@ function connection(options = {}) {
     WebSocketImpl: FakeSocket,
     timers,
     onBall: options.onBall,
+    onMessage: options.onMessage,
     onError: options.onError,
     onStateChange: options.onStateChange,
     baseDelayMs: options.baseDelayMs,
@@ -190,6 +191,26 @@ describe('sequence-aware browser match connection', () => {
     expect(value.snapshot().cursor).toBe(5)
     expect(value.snapshot().state).toBe('reconnecting')
     expect(timers.tasks.size).toBe(1)
+  })
+
+  it('forwards leaderboard updates without advancing the delivery cursor or reconnecting', async () => {
+    const receivedFrames = []
+    const { value, socket } = connection({ since: 4, onMessage: (frame) => receivedFrames.push(frame) })
+    socket.message(subscribed('demo', 4, 4))
+    socket.message({ type: 'sync_complete', matchId: 'demo', lastSeq: 4 })
+    await flushMessages()
+    const update = {
+      type: 'leaderboard_update', matchId: 'demo', lastSeq: 9,
+      leaderboard: [{ rank: 1, user: { id: 7, name: 'Fan' }, points: 10, predictions: 1 }],
+    }
+
+    socket.message(update)
+    await flushMessages()
+
+    expect(receivedFrames.at(-1)).toEqual(update)
+    expect(value.snapshot()).toMatchObject({ cursor: 4, state: 'connected' })
+    expect(FakeSocket.instances).toHaveLength(1)
+    value.stop()
   })
 
   it('stops retrying permanent server errors and allows an explicit cursor reset', async () => {

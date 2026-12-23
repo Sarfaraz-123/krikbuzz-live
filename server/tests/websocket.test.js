@@ -4,7 +4,7 @@ import { performance } from 'node:perf_hooks'
 import request from 'supertest'
 import WebSocket from 'ws'
 import { createApp } from '../src/app.js'
-import { publishBall } from '../src/services/ballBus.js'
+import { publishBall, publishMatchEvent } from '../src/services/ballBus.js'
 import { serializeBallEvent } from '../src/services/ballEvent.js'
 import { createWebSocketHub } from '../src/services/websocketHub.js'
 
@@ -547,6 +547,51 @@ describe('WebSocket replay and live delivery hub', () => {
     const nextLive = liveEvent('demo', 3)
     publishBall(nextLive)
     await expect(nextLivePromise).resolves.toEqual(nextLive)
+    socket.close()
+  })
+
+  it('broadcasts match-scoped leaderboard updates without changing the ball cursor', async () => {
+    const { url } = await startHarness({ matchStates: { demo: 0, other: 0 } })
+    const { socket } = await connectAndSync(`${url}/ws?matchId=demo&since=0`)
+    const { socket: otherSocket } = await connectAndSync(`${url}/ws?matchId=other&since=0`)
+    const leaderboardPromise = nextMessage(socket)
+    const update = {
+      type: 'leaderboard_update', matchId: 'demo', cycle: 2, innings: 1, over: 4, lastSeq: 19,
+      leaderboard: [{ rank: 1, user: { id: 7, name: 'Fan' }, points: 10, predictions: 1 }],
+    }
+    const otherEvent = { type: 'leaderboard_update', matchId: 'other', leaderboard: [] }
+    const otherPromise = nextMessage(otherSocket)
+    publishMatchEvent(otherEvent)
+    await expect(otherPromise).resolves.toEqual(otherEvent)
+    publishMatchEvent(update)
+    await expect(leaderboardPromise).resolves.toEqual(update)
+
+    const ball = liveEvent('demo', 1)
+    const ballPromise = nextMessage(socket)
+    publishBall(ball)
+    await expect(ballPromise).resolves.toEqual(ball)
+    socket.close()
+    otherSocket.close()
+  })
+
+  it('coalesces leaderboard snapshots during replay and sends the latest after sync_complete', async () => {
+    const pageStarted = deferred()
+    const page = deferred()
+    const { url } = await startHarness({
+      matchStates: { demo: 1 },
+      findBalls: async () => { pageStarted.resolve(); return page.promise },
+    })
+    const socket = await connect(`${url}/ws?matchId=demo&since=0`)
+    await expect(nextMessage(socket)).resolves.toMatchObject({ type: 'subscribed', headSeq: 1 })
+    await pageStarted.promise
+    publishMatchEvent({ type: 'leaderboard_update', matchId: 'demo', leaderboard: [{ rank: 2 }] })
+    const latest = { type: 'leaderboard_update', matchId: 'demo', leaderboard: [{ rank: 1 }] }
+    publishMatchEvent(latest)
+    page.resolve([persistedBall('demo', 1)])
+
+    await expect(nextMessage(socket)).resolves.toMatchObject({ type: 'ball', seq: 1 })
+    await expect(nextMessage(socket)).resolves.toMatchObject({ type: 'sync_complete', lastSeq: 1 })
+    await expect(nextMessage(socket)).resolves.toEqual(latest)
     socket.close()
   })
 

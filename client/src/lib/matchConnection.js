@@ -240,6 +240,17 @@ export class MatchConnection {
       return
     }
 
+    if (frame.type === 'leaderboard_update') {
+      if (frame.matchId !== this.matchId || !validCursor(frame.lastSeq) || !Array.isArray(frame.leaderboard)) {
+        throw new Error('Leaderboard update did not match this match connection')
+      }
+      // Ranking frames are independent of delivery replay and never advance the
+      // match-wide ball cursor. Forward for a later view without disrupting the
+      // live scoreboard connection today.
+      this.onMessage(frame)
+      return
+    }
+
     if (frame.type === 'error') {
       const error = new Error(frame.message || 'WebSocket server error')
       error.code = frame.code

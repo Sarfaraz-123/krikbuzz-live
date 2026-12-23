@@ -6,7 +6,7 @@ import { serializeBallEvent } from '../services/ballEvent.js'
 import { parseSequence } from '../services/sequence.js'
 import { measureDatabaseOperation, runMeasuredTransaction } from '../diagnostics.js'
 import { z } from 'zod'
-import { predictionBucketName } from '../services/predictions.js'
+import { formatPredictionHistory, predictionBucketName, readLeaderboardRows } from '../services/predictions.js'
 
 const teamSelection = { id: true, name: true, code: true }
 const predictionSchema = z.object({
@@ -306,6 +306,37 @@ export function createMatchRouter({ prismaProvider, simulatorStarter = startSimu
       createdAt: new Date(row.createdAt),
     }))
     return res.json({ balls })
+  }))
+
+  router.get('/:id/predictions', requireAuth(prismaProvider), asyncHandler(async (req, res) => {
+    const rows = await measureDatabaseOperation(() => prismaProvider().$queryRaw`
+      SELECT m."id" AS "matchId", p."id" AS "predictionId", i."cycle", i."number" AS "innings",
+             p."overNumber", p."bucket"::text AS "bucket", p."points", p."createdAt", p."settledAt",
+             actual."deliveryCount", actual."actualRuns"
+      FROM "Match" AS m
+      LEFT JOIN "Prediction" AS p
+        ON p."userId" = ${req.user.id}
+       AND p."inningsId" IN (SELECT "id" FROM "Innings" WHERE "matchId" = m."id")
+      LEFT JOIN "Innings" AS i ON i."id" = p."inningsId"
+      LEFT JOIN LATERAL (
+        SELECT COUNT(*)::int AS "deliveryCount",
+               COALESCE(SUM(b."batRuns" + b."extras"), 0)::int AS "actualRuns"
+        FROM "Ball" AS b
+        WHERE p."id" IS NOT NULL AND b."inningsId" = p."inningsId" AND b."overNumber" = p."overNumber"
+      ) AS actual ON TRUE
+      WHERE m."id" = ${req.params.id}
+      ORDER BY i."cycle" DESC, i."number" DESC, p."overNumber" DESC
+    `, { operation: 'http.matches.predictions', requestId: req.diagnosticRequestId, matchId: req.params.id, step: 'user_prediction_history' })
+    if (rows.length === 0) throw new HttpError(404, 'Match not found')
+    return res.json({ predictions: formatPredictionHistory(rows) })
+  }))
+
+  router.get('/:id/leaderboard', asyncHandler(async (req, res) => {
+    const snapshot = await measureDatabaseOperation(() => readLeaderboardRows(prismaProvider(), req.params.id), {
+      operation: 'http.matches.leaderboard', requestId: req.diagnosticRequestId, matchId: req.params.id, step: 'single_ranked_aggregate_query',
+    })
+    if (!snapshot) throw new HttpError(404, 'Match not found')
+    return res.json({ matchId: snapshot.matchId, leaderboard: snapshot.leaderboard })
   }))
 
   router.post('/:id/predictions', requireAuth(prismaProvider), asyncHandler(async (req, res) => {

@@ -1,6 +1,6 @@
 import { getPrismaClient } from '../db/client.js'
 import { logSafeError } from '../logging.js'
-import { publishBall } from '../services/ballBus.js'
+import { publishBall, publishMatchEvent } from '../services/ballBus.js'
 import { serializeBallEvent } from '../services/ballEvent.js'
 import { settleOverPredictions } from '../services/predictions.js'
 import { createRequestId, logDiagnostic, measureDatabaseOperation, monotonicNow, monotonicNs, runMeasuredTransaction } from '../diagnostics.js'
@@ -229,12 +229,17 @@ async function persistNextDelivery(matchId, deliveryPicker, playerNames, players
       }
     }
 
+    let leaderboardEvent = null
     if (score.overComplete || score.inningsComplete) {
-      await measureDatabaseOperation(() => settleOverPredictions(tx, {
+      const settlement = await measureDatabaseOperation(() => settleOverPredictions(tx, {
+        matchId,
         inningsId: state.inningsId,
+        cycle: state.cycle,
+        innings: state.inningsNumber,
         overNumber: score.overNumber,
         inningsComplete: score.inningsComplete,
       }), { operation: 'simulator.delivery', operationId, step: 'prediction_settlement', matchId })
+      leaderboardEvent = settlement.leaderboard
     }
 
     await measureDatabaseOperation(() => tx.match.update({
@@ -250,6 +255,7 @@ async function persistNextDelivery(matchId, deliveryPicker, playerNames, players
         bowler: { id: state.bowlerId, name: playerNames.get(state.bowlerId) },
       }, state.inningsNumber),
       matchCompleted,
+      leaderboardEvent,
       seq,
       cycle: state.cycle,
       innings: state.inningsNumber,
@@ -443,6 +449,7 @@ export async function startSimulator(matchId = 'demo', options = {}) {
         const publishStartedAt = monotonicNow()
         const publishedAtNs = monotonicNs()
         publishBall(result.event)
+        if (result.leaderboardEvent) publishMatchEvent({ ...result.leaderboardEvent, lastSeq: result.seq })
         logDiagnostic({
           event: 'simulator.event_published', matchId, seq: result.seq,
           cycle: result.cycle, innings: result.innings, publishedAtNs,

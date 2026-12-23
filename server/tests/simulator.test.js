@@ -4,7 +4,7 @@ const { getPrismaClient } = vi.hoisted(() => ({ getPrismaClient: vi.fn() }))
 vi.mock('../src/db/client.js', () => ({ getPrismaClient }))
 
 const { readMatchInterval, startSimulator, stopSimulator } = await import('../src/simulator/runner.js')
-const { subscribeToBalls } = await import('../src/services/ballBus.js')
+const { subscribeToBalls, subscribeToMatchEvents } = await import('../src/services/ballBus.js')
 
 afterEach(async () => {
   await stopSimulator('demo')
@@ -250,7 +250,10 @@ describe('simulator delivery publication', () => {
     const inningsUpdates = []
     const tx = {
       $queryRaw: vi.fn().mockImplementation(async (strings) => {
-        if (strings.join('').includes('UPDATE "Prediction"')) return []
+        if (strings.join('').includes('UPDATE "Prediction"')) return [{ id: 19, userId: 9, points: 10 }]
+        if (strings.join('').includes('WITH totals')) return [{
+          matchId: 'demo', userId: 9, name: 'Fan', points: 10, predictionCount: 1, rank: 1,
+        }]
         return [{
           id: 'demo', teamAId: 1, teamBId: 2, currentCycle: match.currentCycle, lastSeq: match.lastSeq,
           status: match.status, simulatorState: match.simulatorState,
@@ -294,6 +297,13 @@ describe('simulator delivery publication', () => {
       events.push(event)
       if (events.length === 1) resolveFirstEvent(event)
     })
+    const leaderboardEvents = []
+    let resolveLeaderboard
+    const firstLeaderboard = new Promise((resolve) => { resolveLeaderboard = resolve })
+    const unsubscribeLeaderboard = subscribeToMatchEvents((event) => {
+      leaderboardEvents.push(event)
+      resolveLeaderboard(event)
+    })
 
     await expect(startSimulator('demo', {
       matchIntervalMs: 2_000,
@@ -301,6 +311,7 @@ describe('simulator delivery publication', () => {
       deliveryPicker: () => ({ batRuns: 1, extras: 0, isLegal: true, isWicket: false }),
     })).resolves.toBe(true)
     await firstEvent
+    await firstLeaderboard
 
     expect(events[0]).toMatchObject({ seq: 10, cycle: 1, innings: 2, totalRuns: 10 })
     expect(match).toMatchObject({ status: 'completed', currentCycle: 1, lastSeq: 10 })
@@ -309,6 +320,10 @@ describe('simulator delivery publication', () => {
       where: { inningsId: 20, overNumber: 20 }, _sum: { batRuns: true, extras: true },
     })
     expect(tx.$queryRaw.mock.calls.some(([strings]) => strings.join('').includes('UPDATE "Prediction"'))).toBe(true)
+    expect(leaderboardEvents[0]).toMatchObject({
+      type: 'leaderboard_update', matchId: 'demo', cycle: 1, innings: 2, over: 20,
+      leaderboard: [{ rank: 1, user: { id: 9, name: 'Fan' }, points: 10 }],
+    })
     expect(tx.innings.create).not.toHaveBeenCalled()
 
     await vi.advanceTimersByTimeAsync(1_999)
@@ -330,5 +345,6 @@ describe('simulator delivery publication', () => {
     expect(match.simulatorState).toMatchObject({ cycle: 2, inningsNumber: 1, runs: 1, wickets: 0, legalBalls: 1 })
 
     unsubscribe()
+    unsubscribeLeaderboard()
   })
 })

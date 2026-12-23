@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import request from 'supertest'
 import jwt from 'jsonwebtoken'
 import { createApp } from '../src/app.js'
-import { settleOverPredictions } from '../src/services/predictions.js'
+import { formatPredictionHistory, settleOverPredictions } from '../src/services/predictions.js'
 
 const secret = 'prediction-tests-secret-with-more-than-32-characters'
 
@@ -125,5 +125,74 @@ describe('prediction settlement', () => {
     await settleOverPredictions(tx, { inningsId: 41, overNumber: 1 })
     expect(tx.$queryRaw).toHaveBeenCalledOnce()
     expect(tx.prediction.updateMany).not.toHaveBeenCalled()
+  })
+
+  it('returns a committed leaderboard snapshot after points have been persisted', async () => {
+    const tx = {
+      ball: { aggregate: vi.fn().mockResolvedValue({ _sum: { batRuns: 6, extras: 0 } }) },
+      $queryRaw: vi.fn()
+        .mockResolvedValueOnce([{ id: 18, userId: 7, points: 10 }])
+        .mockResolvedValueOnce([
+          { matchId: 'demo', userId: 7, name: 'Fan A', points: 10, predictionCount: 1, rank: 1 },
+          { matchId: 'demo', userId: 8, name: 'Fan B', points: 10, predictionCount: 1, rank: 1 },
+        ]),
+      prediction: { updateMany: vi.fn().mockResolvedValue({ count: 0 }) },
+    }
+    const result = await settleOverPredictions(tx, {
+      matchId: 'demo', inningsId: 40, cycle: 3, innings: 1, overNumber: 2,
+    })
+    expect(result).toMatchObject({ settledCount: 1, leaderboard: {
+      type: 'leaderboard_update', matchId: 'demo', cycle: 3, innings: 1, over: 2,
+      leaderboard: [
+        { rank: 1, user: { id: 7, name: 'Fan A' }, points: 10 },
+        { rank: 1, user: { id: 8, name: 'Fan B' }, points: 10 },
+      ],
+    } })
+    expect(tx.$queryRaw).toHaveBeenCalledTimes(2)
+  })
+})
+
+describe('prediction history and leaderboard APIs', () => {
+  afterEach(() => vi.restoreAllMocks())
+
+  it('returns the authenticated user’s pending and settled predictions with actual over results', async () => {
+    const { app, token, tx } = makePredictionApp()
+    tx.$queryRaw.mockResolvedValue([
+      {
+        matchId: 'demo', predictionId: 12, cycle: 4, innings: 1, overNumber: 3,
+        bucket: '6-10', points: 10, createdAt: new Date('2026-12-23T10:00:00Z'),
+        settledAt: new Date('2026-12-23T10:02:00Z'), deliveryCount: 6, actualRuns: 6,
+      },
+      {
+        matchId: 'demo', predictionId: 13, cycle: 4, innings: 1, overNumber: 4,
+        bucket: '11+', points: 0, createdAt: new Date('2026-12-23T10:03:00Z'),
+        settledAt: null, deliveryCount: 0, actualRuns: 0,
+      },
+    ])
+    const response = await request(app).get('/api/matches/demo/predictions')
+      .set('Authorization', `Bearer ${token}`)
+    expect(response.status).toBe(200)
+    expect(response.body.predictions).toMatchObject([
+      { id: 12, innings: 1, cycle: 4, over: 3, bucket: '6-10', status: 'settled', actual: { runs: 6, bucket: '6-10' }, points: 10 },
+      { id: 13, innings: 1, cycle: 4, over: 4, bucket: '11+', status: 'pending', actual: null, points: 0 },
+    ])
+    expect(formatPredictionHistory([{ matchId: 'demo', predictionId: null }])).toEqual([])
+  })
+
+  it('returns match-scoped competition ranks, preserving equal ranks for ties', async () => {
+    const { app, tx } = makePredictionApp()
+    tx.$queryRaw.mockResolvedValue([
+      { matchId: 'demo', userId: 7, name: 'Fan A', points: 20, predictionCount: 3, rank: 1 },
+      { matchId: 'demo', userId: 8, name: 'Fan B', points: 20, predictionCount: 4, rank: 1 },
+      { matchId: 'demo', userId: 9, name: 'Fan C', points: 10, predictionCount: 2, rank: 3 },
+    ])
+    const response = await request(app).get('/api/matches/demo/leaderboard')
+    expect(response.status).toBe(200)
+    expect(response.body).toEqual({ matchId: 'demo', leaderboard: [
+      { rank: 1, user: { id: 7, name: 'Fan A' }, points: 20, predictions: 3 },
+      { rank: 1, user: { id: 8, name: 'Fan B' }, points: 20, predictions: 4 },
+      { rank: 3, user: { id: 9, name: 'Fan C' }, points: 10, predictions: 2 },
+    ] })
+    expect(tx.$queryRaw).toHaveBeenCalledOnce()
   })
 })

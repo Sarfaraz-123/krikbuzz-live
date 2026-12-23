@@ -6,7 +6,7 @@ Krikbuzz Live is a cricket match centre project for **India AI Open 2026, Round 
 
 The project objective is to give fans one place to follow a cricket match as it happens: a current score, ball-by-ball updates, predictions, fan chat, and answers grounded in stored match data. The intended demo match ID is `demo`.
 
-The current implementation covers match listing, live score synchronization, scorecards, recent delivery history, reconnect recovery, and local backend load verification. Predictions, chat, moderation, AI features, and deployment remain planned.
+The current implementation covers match listing, live score synchronization, scorecards, recent delivery history, reconnect recovery, local backend load verification, and next-over predictions with persisted history, settlement, match-scoped rankings, and live rank notifications. Chat, moderation, AI features, and deployment remain planned.
 
 ## Contents
 
@@ -318,9 +318,32 @@ The backend defaults to port `3000`. These are the HTTP routes currently registe
 | `GET /api/matches/:id` | Returns match metadata, teams, current-cycle innings, the current scoreboard, and `lastSeq`; also includes `recentCycleSummaries` and `nextCycleAt` for completed-result presentation. Returns `404` if the match does not exist. | Public |
 | `GET /api/matches/:id/scorecard` | Returns match status, current cycle, `lastSeq`, innings and batting/bowling figures aggregated from persisted deliveries. Returns `404` if the match does not exist. | Public |
 | `GET /api/matches/:id/balls?since=<seq>` | Returns `{ "balls": [...] }` in ascending sequence order, strictly after the non-negative integer `since`. `since` defaults to `0`; an existing match with no later deliveries returns an empty array. Returns `400` for an invalid cursor and `404` for an unknown match. | Public |
+| `POST /api/matches/:id/predictions` | JSON body: `{ "innings": 1, "over": 2, "bucket": "0-5" }`; requires a bearer token. Accepts one prediction per authenticated user, innings and over before the target over starts. Returns the created unsettled prediction with `201`; returns `409` when the window is closed or a prediction already exists. | Authenticated |
+| `GET /api/matches/:id/predictions` | Returns the authenticated user’s persisted prediction history with pending/settled status, predicted bucket, actual runs and bucket when available, and points. | Authenticated |
+| `GET /api/matches/:id/leaderboard` | Returns match-scoped points and rankings for users with at least one prediction, across all innings and cycles. Equal points share standard competition ranks (for example, `1, 1, 3`). Pending picks count as zero until settled. | Public |
 | `POST /api/matches/:id/simulate` | Starts the in-process simulator and returns `202` with `status` and `matchId`; returns `409` if that match’s simulator is already running. | Bearer token with admin role |
 
-The server automatically starts the seeded `demo` simulator on startup, so a request to start `demo` again in that same process returns `409`. After the second innings completes, the API and scorecard expose the completed result for `MATCH_INTERVAL_MS` before the next cycle starts. The default pause is 500 ms and the interval is capped at three seconds. The hackathon brief requires at least one persisted delivery every three seconds and an always-live looping demo, without stating an inter-match exception. Prediction, leaderboard, chat, and Ask the Match endpoints are not implemented.
+The prediction request must name the active innings and its currently open next over (1–20). Once any delivery in that over is persisted, including a wide or no-ball, submissions for it are locked. The database unique constraint prevents duplicate user/innings/over entries, including concurrent submissions. At over completion, persisted batter runs plus extras determine the bucket: exact bucket earns 10 points, an adjacent bucket earns 3, and a non-adjacent bucket earns 0. Settlement is idempotent and committed in the same simulator transaction as the over-ending delivery and score update. If an innings ends before a previously predicted over is played, that unsettled prediction is closed for zero points and its actual result is returned as unavailable. Leaderboard points are aggregated from persisted prediction points; rankings are match-specific across cycles and tied scores share competition ranks. This rank style and cross-cycle scope are implementation choices because the brief only says “current rankings.”
+
+When settlement changes points, connected sockets subscribed to that match receive a separate `leaderboard_update` frame after the database transaction commits. This lifecycle notification is not a ball delivery and does not advance the match-wide `seq` cursor. A reconnecting client should fetch `GET /api/matches/:id/leaderboard` for the latest snapshot; delivery replay remains unchanged.
+
+Example leaderboard frame:
+
+```json
+{
+  "type": "leaderboard_update",
+  "matchId": "demo",
+  "cycle": 2,
+  "innings": 1,
+  "over": 4,
+  "lastSeq": 87,
+  "leaderboard": [
+    { "rank": 1, "user": { "id": 7, "name": "Fan" }, "points": 10, "predictions": 1 }
+  ]
+}
+```
+
+The server automatically starts the seeded `demo` simulator on startup, so a request to start `demo` again in that same process returns `409`. After the second innings completes, the API and scorecard expose the completed result for `MATCH_INTERVAL_MS` before the next cycle starts. The default pause is 500 ms and the interval is capped at three seconds. The hackathon brief requires at least one persisted delivery every three seconds and an always-live looping demo, without stating an inter-match exception. Chat and Ask the Match endpoints are not implemented.
 
 ### WebSocket delivery stream
 
@@ -401,7 +424,10 @@ From the repository root, run the backend tests:
 
 ```bash
 (cd server && npm test)
+(cd server && RUN_PREDICTIONS_DB_VERIFY=1 npm run verify:predictions-db)
 ```
+
+The prediction database verification creates uniquely named temporary match and fan records, tests submission/locking/settlement/history/tie ranking/post-commit WebSocket notification, and removes those temporary rows in its cleanup path. It does not touch the seeded `demo` match.
 
 From the repository root, run the client checks:
 
@@ -413,7 +439,7 @@ From the repository root, run the client checks:
 
 Install backend dependencies before running the client tests; the client test script reuses `server/node_modules/vitest` rather than adding a second Vitest dependency.
 
-The current frontend suite passes **66 tests across 5 files**; the backend suite passes **81 tests across 8 files**. Frontend requests use controlled mocks and backend unit/API tests mock Prisma; these suites do not replace live database or multi-client checks. Oxlint and the Vite production build pass.
+The current frontend suite passes **67 tests across 5 files**; the backend suite passes **93 tests across 9 files**. Frontend requests use controlled mocks and most backend unit/API tests mock Prisma; the opt-in prediction verification additionally exercised the live configured database using temporary records. These suites do not replace broader live database or multi-client checks. Oxlint and the Vite production build pass.
 
 ### Controlled backend stability verification
 
@@ -517,7 +543,7 @@ socket.onmessage = ({ data }) => {
 - The scorecard response contains dismissal counts but no dismissal type or reliable participation/did-not-bat flag. The UI shows `Out` for recorded dismissals and only shows `Not out` for a batter with faced balls and no recorded dismissal.
 - Total extras are derivable from the full scorecard aggregates, but the API has no extras breakdown or maidens. The UI does not derive fall of wickets from its bounded delivery feed.
 - `GET /api/matches` provides a current-cycle scoreboard, not both innings' full final scores. Completed match cards show the persisted result and link to the detail scorecard for both innings rather than deriving a missing score.
-- The schema includes prediction and message models, but their APIs and business logic are not implemented.
+- Prediction submission, history, settlement, leaderboard aggregation, and post-commit socket notification use the existing schema. `npm run verify:predictions-db` runs a controlled verification against the configured database using a temporary uniquely named match and users, then removes those rows. It verified concurrent duplicate prevention, over locking, settlement, history, tied ranking, and WebSocket publication. Prediction selection UI is not integrated. The schema also includes message models, but chat APIs and business logic are not implemented.
 - The owner-reported manual checks cover live scores, scorecards, reconnect replay, innings transition, completed match result, cycle restart, outage recovery, and responsive layout. The current UI redesign still needs browser verification at the listed viewport widths; no browser pass is claimed here.
 - The prior concurrent REST failures were followed by instrumented P2028 transaction-acquisition failures. Single-statement read paths and shorter simulator transactions were implemented; the latest 375-request local run had no failures. This does not establish long-run or deployed stability.
 - One earlier post-adjustment match transition measured below three seconds. The fresh final window recorded a 5,601 ms active-play gap with `P2028` followed by `ENETUNREACH`; persisted-state progress resumed after reloading the existing watched child. Sustained cadence is not established, and the 50-client p95 exceeded one second.
@@ -529,7 +555,7 @@ socket.onmessage = ({ data }) => {
 ## Upcoming development roadmap
 
 1. Browser-check the current layouts and lifecycle timeline at 320, 360, 390, 430, 768, 1024, 1280, and 1440px; repeat simulator transition cadence checks over a longer run.
-2. Implement predictions, settlement, and leaderboard behavior.
+2. Integrate prediction selection, history, and leaderboard views into the frontend.
 3. Add match chat, rate limiting, and moderation.
 4. Integrate grounded AI commentary and Ask the Match using stored match data; keep AI work off the scoring path.
 5. Add durable database integration tests and repeat multi-client realtime/load checks in the deployment environment.

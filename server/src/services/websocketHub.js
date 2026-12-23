@@ -2,7 +2,7 @@ import { WebSocketServer, WebSocket } from 'ws'
 import { logSafeError } from '../logging.js'
 import { getPrismaClient } from '../db/client.js'
 import { serializeBallEvent } from './ballEvent.js'
-import { subscribeToBalls } from './ballBus.js'
+import { subscribeToBalls, subscribeToMatchEvents } from './ballBus.js'
 import { parseSequence } from './sequence.js'
 import { logDiagnostic, monotonicNow, monotonicNs, safeErrorCategory } from '../diagnostics.js'
 
@@ -62,6 +62,7 @@ export function createWebSocketHub({
   server,
   prismaProvider = getPrismaClient,
   subscribe = subscribeToBalls,
+  subscribeEvents = subscribeToMatchEvents,
   heartbeatIntervalMs = 30_000,
   maxBufferedBytes = 256 * 1024,
   maxReplayBufferBytes = 256 * 1024,
@@ -310,6 +311,23 @@ export function createWebSocketHub({
     })
   }
 
+  function broadcastMatchEvent(event) {
+    if (closed || !event || typeof event.matchId !== 'string' || typeof event.type !== 'string') return
+    const clients = clientsByMatch.get(event.matchId)
+    if (!clients?.size) return
+    let payload
+    try {
+      payload = JSON.stringify(event)
+    } catch (error) {
+      logSafeError('WebSocket match event serialization failed', error)
+      return
+    }
+    for (const state of [...clients]) {
+      if (state.phase === 'live') sendFrameToClient(state, payload)
+      else if (state.phase === 'syncing' && !state.closed) state.controlEvents.set(event.type, payload)
+    }
+  }
+
   function discardCoveredBufferedEvents(state, headSeq) {
     state.headSeq = headSeq
     for (const [seq, event] of state.buffer) {
@@ -408,6 +426,11 @@ export function createWebSocketHub({
         }))
         if (!ready || state.closed) return false
         state.phase = 'live'
+        const controlEvents = [...state.controlEvents.values()]
+        state.controlEvents.clear()
+        for (const payload of controlEvents) {
+          if (!sendFrameToClient(state, payload)) return false
+        }
         return true
       }
 
@@ -535,6 +558,7 @@ export function createWebSocketHub({
       phase: 'syncing',
       buffer: new Map(),
       bufferedBytes: 0,
+      controlEvents: new Map(),
       closed: false,
       replayEvents: 0,
       replayBatchCount: 0,
@@ -564,6 +588,7 @@ export function createWebSocketHub({
 
   server.on('upgrade', onUpgrade)
   const unsubscribe = subscribe(broadcastBall)
+  const unsubscribeEvents = subscribeEvents(broadcastMatchEvent)
   const heartbeat = setInterval(() => {
     for (const client of wss.clients) {
       const state = stateByClient.get(client)
@@ -594,6 +619,7 @@ export function createWebSocketHub({
     clearInterval(heartbeat)
     server.off('upgrade', onUpgrade)
     unsubscribe()
+    unsubscribeEvents()
 
     closePromise = new Promise((resolve) => {
       const forceTimer = setTimeout(() => {

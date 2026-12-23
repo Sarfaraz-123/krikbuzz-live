@@ -6,7 +6,7 @@ Krikbuzz Live is a cricket match centre project for **India AI Open 2026, Round 
 
 The project objective is to give fans one place to follow a cricket match as it happens: a current score, ball-by-ball updates, predictions, fan chat, and answers grounded in stored match data. The intended demo match ID is `demo`.
 
-The current implementation covers match listing, live score synchronization, scorecards, recent delivery history, reconnect recovery, next-over predictions with persisted settlement and match-scoped rankings, and match chat with reconnect recovery. The frontend includes fan sign-in/sign-up, prediction entry and history, a live leaderboard, and an admin moderation queue for fan chat. Fan messages are rate limited and held for approval before appearing in public history or WebSocket events. AI features and deployment remain planned.
+The current implementation covers match listing, live score synchronization, scorecards, recent delivery history, reconnect recovery, next-over predictions with persisted settlement and match-scoped rankings, and match chat with reconnect recovery. The frontend includes fan sign-in/sign-up, prediction entry and history, a live leaderboard, and an admin moderation queue for chat messages that need review. Gemini automatically approves safe messages and blocks abusive ones; uncertain or unavailable classifications stay private for admin review. AI commentary, match Q&A, and deployment remain planned.
 
 ## Contents
 
@@ -21,7 +21,7 @@ The hackathon brief asks for a mobile-first cricket experience that fans can kee
 | Status | What is present |
 | --- | --- |
 | Implemented | Backend health, auth, match reads, scorecards, predictions, leaderboard, and moderated match chat; per-user chat rate limiting; same-server WebSocket broadcasting and ordered delivery replay; persisted match results and automatic cycle transition; API-backed match listing and detail; sequence-aware score, scorecard, delivery, and chat synchronization; reconnect recovery; responsive Midnight Teal UI with compact traditional scorecard tables and innings/cycle summaries. |
-| Automated checks | Frontend: 81 tests across 6 files. Backend: 109 tests across 11 files. Client lint and production build pass. Frontend requests use controlled transports; most backend unit/API tests mock Prisma. The opt-in chat and prediction verifications use temporary configured-database records. |
+| Automated checks | Frontend: 81 tests across 6 files. Backend: 122 tests across 12 files. Client lint and production build pass. Frontend requests use controlled transports; most backend unit/API tests mock Prisma. The opt-in chat and prediction verifications use temporary configured-database records. |
 | Backend stability | The final 375-request local REST run passed. A 50-client, 20-delivery WebSocket run preserved every event, but its p95 generation-to-receipt latency exceeded one second. Recent cadence diagnostics show occasional >3-second gaps during successful but slow database transactions. |
 | Phase 2.6 status | Remains open: the latest delivery sample did not meet the 3-second maximum, and the one-second 50-client delivery target is not established. Public-network latency and browser checks across all requested viewports remain unverified. |
 | Fixtures | Contract-shaped examples remain under `client/src/data/fixtures.js` for tests. The normal app does not fall back to fixtures when the backend is unavailable. |
@@ -61,7 +61,7 @@ The hackathon brief asks for a mobile-first cricket experience that fans can kee
 | Vitest | Frontend component/utility and backend tests. The client test command reuses the Vitest installation in `server/` to avoid a second copy. |
 | Oxlint | Client lint command. There is no backend lint script. |
 | `ws` | WebSocket delivery transport attached to the existing HTTP server. |
-| `@google/genai` | Present in server dependencies but not used by current source code. |
+| `@google/genai` | Server-side Gemini chat moderation with a constrained safe/abusive/uncertain classification and bounded request timeout. |
 
 ## High-level system architecture
 
@@ -246,7 +246,7 @@ Copy the root `.env.example` to `server/.env` only if `server/.env` does not alr
 | `DIAGNOSTICS_LOG_FILE` | No | Diagnostic JSONL path, relative to the backend working directory; defaults to `logs/diagnostics.jsonl`. The generated `server/logs/` directory is Git-ignored. |
 | `ADMIN_EMAIL` | For seeding | Email for the seeded admin account. |
 | `ADMIN_PASSWORD` | For seeding | Password for the seeded admin account. It is stored as an Argon2id hash. |
-| `GEMINI_API_KEY` | No | Reserved for a proposed Gemini integration; current source does not read it. |
+| `GEMINI_API_KEY` | No | Server-only Google AI Studio key for chat moderation. If unset or Gemini is unavailable, new messages stay pending for admin review and are not public. Obtain a key from [Google AI Studio](https://aistudio.google.com/api-keys) and put it only in `server/.env`; never use a `VITE_` variable. The default moderation model is `gemini-helium`. |
 | `VITE_API_BASE_URL` | No | Public API origin (scheme and host only) for deployments where frontend and backend use different origins. Leave blank for same-origin `/api` requests. Never put secrets here. |
 | `VITE_WS_BASE_URL` | No | Optional public WebSocket origin (scheme and host only). Leave blank to derive `ws://` or `wss://` from the API/page origin. Never put secrets here. |
 
@@ -280,7 +280,7 @@ From the repository root, create the local server environment file only if it is
 if [ ! -f server/.env ]; then cp .env.example server/.env; fi
 ```
 
-Edit `server/.env` privately with the database and admin settings from the table above. Do not paste credentials into the README, source code, or client environment.
+Edit `server/.env` privately with the database and admin settings from the table above. To enable automatic chat moderation, add the Gemini key from [Google AI Studio](https://aistudio.google.com/api-keys) as `GEMINI_API_KEY` in this server-only file. Do not paste credentials into the README, source code, or client environment.
 
 ## Database setup, migrations, and seeding
 
@@ -328,7 +328,7 @@ The backend defaults to port `3000`. These are the HTTP routes currently registe
 | `GET /api/matches/:id/predictions` | Returns the authenticated user’s persisted prediction history with pending/settled status, predicted bucket, actual runs and bucket when available, and points. | Authenticated |
 | `GET /api/matches/:id/leaderboard` | Returns match-scoped points and rankings for users with at least one prediction, across all innings and cycles. Equal points share standard competition ranks (for example, `1, 1, 3`). Pending picks count as zero until settled. | Public |
 | `GET /api/matches/:id/chat?limit=<n>&beforeId=<id>` | Returns up to 100 approved public messages in chronological order. `beforeId` pages older messages; `afterId` retrieves missed messages after reconnect. The default page size is 50. | Public |
-| `POST /api/matches/:id/chat` | JSON body `{ "text": "Nice shot!" }`; trims and accepts 1–500 non-whitespace characters. Persists new messages as `pending`; it does not publish them to public subscribers until approved. Limits each fan to 5 messages per rolling 10 seconds per backend process; returns `429` with `Retry-After` when exceeded. | Fan bearer token |
+| `POST /api/matches/:id/chat` | JSON body `{ "text": "Nice shot!" }`; trims and accepts 1–500 non-whitespace characters. Gemini checks the text before persistence: safe messages are persisted as `approved` and then published; abusive messages return `422` without persistence; uncertain results, missing credentials, timeouts, quota exhaustion, or provider failures persist as `pending` for admin review and remain private. Limits each fan to 5 messages per rolling 10 seconds per backend process; returns `429` with `Retry-After` when exceeded. | Fan bearer token |
 | `GET /api/matches/:id/chat/moderation?limit=<n>&beforeId=<id>` | Returns a bounded page of pending messages for moderator review. | Admin bearer token |
 | `PATCH /api/matches/:id/chat/:messageId/moderation` | JSON body `{ "action": "approve" }` or `{ "action": "reject" }`. Approval publishes the persisted approved message once; rejection keeps it out of public history and events. Conflicting repeat decisions return `409`. | Admin bearer token |
 | `POST /api/matches/:id/simulate` | Starts the in-process simulator and returns `202` with `status` and `matchId`; returns `409` if that match’s simulator is already running. | Bearer token with admin role |
@@ -355,7 +355,7 @@ Example leaderboard frame:
 
 The server automatically starts the seeded `demo` simulator on startup, so a request to start `demo` again in that same process returns `409`. Active simulator tick starts are aligned to `DELIVERY_INTERVAL_MS` (2000 ms by default); transaction time is included in the schedule rather than followed by a fixed sleep. After the second innings completes, the API and scorecard expose the result for at least `MATCH_INTERVAL_MS` (500 ms by default) before the next cycle starts. The scheduler aligns the first new delivery with the active cadence after cycle initialization. Database/network failures can exceed the three-second delivery requirement; cadence must be verified against actual persisted timestamps.
 
-Chat uses `GET /api/matches/:id/chat` for approved bounded history and `beforeId` for older pages. On reconnect, the browser requests messages after its last received chat-message ID and merges REST recovery with approved live frames by message ID. Chat message IDs are independent from the global delivery `seq` and never advance it. Fan submissions remain pending until an admin approves them; rejected and pending messages are not returned publicly or broadcast. Messages are rendered as plain text in the client.
+Chat uses `GET /api/matches/:id/chat` for approved bounded history and `beforeId` for older pages. On reconnect, the browser requests messages after its last received chat-message ID and merges REST recovery with approved live frames by message ID. Chat message IDs are independent from the global delivery `seq` and never advance it. Gemini safe decisions are approved automatically; messages needing review remain pending until an admin approves them. Rejected and pending messages are not returned publicly or broadcast. Messages are rendered as plain text in the client. Moderation runs before any database write and outside simulator transactions.
 
 ### WebSocket delivery stream
 
@@ -437,11 +437,12 @@ From the repository root, run the backend tests and, when a configured live data
 ```bash
 (cd server && npm test)
 (cd server && npm run verify:chat-db)
+(cd server && npm run verify:chat-gemini)
 (cd server && RUN_PREDICTIONS_DB_VERIFY=1 npm run verify:predictions-db)
 (cd server && npm run verify:delivery-cadence)
 ```
 
-The chat database verification requires the existing database, `JWT_SECRET`, and seeded `demo` match. It creates uniquely named temporary users and messages on `demo`, verifies fan/admin authorization, pending/public visibility, rate limiting, approval/rejection, and publication, then deletes only those temporary users and their messages in a cleanup path. It does not change match, simulator, ball, or prediction rows. The prediction database verification creates uniquely named temporary match and fan records, tests submission/locking/settlement/history/tie ranking/post-commit WebSocket notification, and removes those temporary rows in its cleanup path. It does not touch the seeded `demo` match.
+The chat database verification requires the existing database, `JWT_SECRET`, and seeded `demo` match. It creates uniquely named temporary users and messages on `demo`, verifies email format/normalization/password hashing/case-insensitive `409`, fan/admin authorization, pending/public visibility, rate limiting, approval/rejection, and publication, then deletes only those temporary users and their messages in a cleanup path. It injects an uncertain classification to exercise the manual-review path and does not change match, simulator, ball, or prediction rows. `verify:chat-gemini` skips safely if `GEMINI_API_KEY` is absent; with a key, it sends a safe sample and, if the safe call succeeds, a clear-threat sample through the real Gemini-backed API. It removes only its temporary user/messages. Gemini availability and quota are external dependencies. The prediction database verification creates uniquely named temporary match and fan records, tests submission/locking/settlement/history/tie ranking/post-commit WebSocket notification, and removes those temporary rows in its cleanup path. It does not touch the seeded `demo` match.
 
 From the repository root, run the client checks:
 
@@ -453,7 +454,7 @@ From the repository root, run the client checks:
 
 Install backend dependencies before running the client tests; the client test script reuses `server/node_modules/vitest` rather than adding a second Vitest dependency.
 
-Automated backend tests cover moderation authorization, message validation/rate limiting, and approved-only WebSocket events. Frontend tests cover moderator queue actions and rate-limit feedback. `verify:chat-db` exercises authenticated chat and moderation against the configured database using isolated temporary records. Test counts and command outcomes from this Phase 3.7 run are reported below. The cadence command uses one existing running server and reports same-host monotonic client receipt gaps for newly persisted WebSocket deliveries. Do not start another backend to run it. These checks do not replace deployed-network or large multi-client checks.
+Automated backend tests cover moderation authorization, message validation/rate limiting, Gemini decisions/fail-closed behavior, and approved-only WebSocket events. Frontend tests cover moderator queue actions and rate-limit feedback. `verify:chat-db` exercises authenticated chat, moderation, and account handling against the configured database using isolated temporary records. The cadence command uses one existing running server and reports same-host monotonic client receipt gaps for newly persisted WebSocket deliveries. Do not start another backend to run it. These checks do not replace deployed-network or large multi-client checks.
 
 ### Controlled backend stability verification
 
@@ -487,7 +488,9 @@ A prior local read check during database instability found `/api/health` returni
 
 ### Phase 3.7 verification
 
-`npm run verify:chat-db` passed against the configured Supabase database and the existing `demo` match. The script created two temporary users and five messages, verified authenticated fan posting, empty-message rejection, the sixth-message `429`, pending-message privacy, admin-only queue access, approval/rejection, and that only approval publishes an event. It removed the test users and their messages afterward; no match, ball, prediction, or simulator data was changed. Automated WebSocket tests also verify that pending/rejected chat frames are not sent and approved frames remain match-scoped.
+`npm run verify:chat-db` passed against the configured Supabase database and existing `demo` match. It verified email format and normalization, Argon2id hashing, case-insensitive duplicate signup returning `409`, uppercase login, fan/admin authorization, empty-message rejection, the sixth-message `429`, pending-message privacy, admin-only queue access, approval/rejection, and that only approval publishes. It removed the two temporary users and five messages; no match, ball, prediction, or simulator data was changed. Automated WebSocket tests verify that pending/rejected chat frames are not sent and approved frames remain match-scoped.
+
+The Gemini model catalog was queried with the configured server key. It listed `gemini-helium`, `gemini-4-helium`, and `gemini-3.8-flash` as text-generation IDs. Minimal `generateContent` checks returned HTTP `200` for both Helium IDs (3,349 ms and 5,042 ms); both reported served model version `gemini-helium`. `gemini-3.8-flash` timed out after 15,008 ms. The moderation call uses `gemini-helium`, a low thinking level, a 128-token response budget, and an 8-second client timeout (the provider request deadline remains 10 seconds). This gives the classification response enough output budget while keeping the AI call outside database transactions. The end-to-end moderation check passed: a safe message was approved, persisted, and broadcast; an abusive message received HTTP `422` with no persistence or broadcast. Provider availability and quota can vary.
 
 The cadence target reported by the running simulator was **2,000 ms**. Server monotonic diagnostics for successful persisted sequences **15,228–15,265** in cycle 64, innings 2 measured **38 gaps**: average **2,208.71 ms**, p95 **3,164.26 ms**, maximum **7,608.09 ms**, with **2/38** over three seconds. Sequence 15,228 had a 3,164.26 ms gap; sequence 15,254 had a 7,608.09 ms gap alongside a successful **7,207.50 ms** simulator tick. These were active-play intervals; no innings or cycle transition occurred. The separate one-client `verify:delivery-cadence` run received 24 consecutive new events (15,228–15,251) and measured 23 post-first-event receipt intervals averaging **2,012.14 ms**, p95 **2,740.33 ms**, maximum **2,904.66 ms**, with none over three seconds. That client-only interval omits the first persisted gap before sequence 15,228, so the server diagnostic is the more complete cadence result. The local sample therefore still records cadence misses; the 2,000 ms target does not guarantee a three-second maximum when database operations stall. No multi-client latency or concurrent REST load test was run in this phase, and public-network latency remains unverified.
 
@@ -571,9 +574,9 @@ socket.onmessage = ({ data }) => {
 - Keep `sslmode=verify-full` and URL-encode reserved password characters in PostgreSQL URLs.
 - Passwords use Argon2id; JWTs are verified on the server, and the server assigns new users the `fan` role. Admin privileges come from the seed configuration.
 - Request bodies are validated with Zod. Error logging omits full error messages to reduce the chance of printing credentials.
-- Chat sending is fan-authenticated and limited to 500 trimmed characters. New messages remain pending until an admin approves them; only approved messages appear in public history and WebSocket events. Moderation is manual and has no automated or AI classifier.
+- Chat sending is fan-authenticated and rate limited. Gemini moderation runs before message persistence: safe content is approved automatically, abusive content returns `422`, and uncertain/provider-failure cases remain pending. The model receives only the candidate message text. Admin review stays available for pending messages. Live Gemini moderation was verified with the configured key and `gemini-helium`.
 - Express CORS currently uses its default permissive configuration. Restrict allowed origins before exposing a production deployment.
-- Do not put `GEMINI_API_KEY` or other secrets in the browser bundle. Gemini is not integrated yet.
+- Keep `GEMINI_API_KEY` in `server/.env`; never expose it through a `VITE_` variable or browser bundle. Gemini chat moderation is integrated, while AI commentary and match Q&A are not.
 
 ## Known limitations and setup dependencies
 
@@ -588,12 +591,12 @@ socket.onmessage = ({ data }) => {
 - Total extras are derivable from the full scorecard aggregates, but the API has no extras breakdown or maidens. The UI does not derive fall of wickets from its bounded delivery feed.
 - `GET /api/matches` provides a current-cycle scoreboard, not both innings' full final scores. Completed match cards show the persisted result and link to the detail scorecard for both innings rather than deriving a missing score.
 - Prediction submission, history, settlement, leaderboard aggregation, and post-commit socket notification use the existing schema. `npm run verify:predictions-db` runs a controlled verification against the configured database using a temporary uniquely named match and users, then removes those rows. It verified concurrent duplicate prevention, over locking, settlement, history, tied ranking, and WebSocket publication. The prediction frontend is integrated and automatically uses the signed-in fan token for protected requests; browser end-to-end verification against the live backend remains outstanding.
-- Chat moderation uses the existing `Message.moderationStatus` field and requires no schema migration. The sliding-window limiter is in process memory, so its 5-per-10-second limit is per user per backend instance and resets on restart; this single-instance demo does not provide a shared distributed limit.
+- Chat moderation uses the existing `Message.moderationStatus` field and requires no schema migration. Gemini safe results are auto-approved; abusive results are rejected without persistence. Uncertain results and API-key, timeout, quota, or provider failures remain pending and private for admin review. The sliding-window limiter is in process memory, so its 5-per-10-second limit is per user per backend instance and resets on restart; this single-instance demo does not provide a shared distributed limit. AI classification can make mistakes and is not a substitute for human review or a robust production trust-and-safety system.
 - The owner-reported manual checks cover live scores, scorecards, reconnect replay, innings transition, completed match result, cycle restart, outage recovery, and responsive layout. The current UI redesign still needs browser verification at the listed viewport widths; no browser pass is claimed here.
 - The prior concurrent REST failures were followed by instrumented P2028 transaction-acquisition failures. Single-statement read paths and shorter simulator transactions were implemented; the latest 375-request local run had no failures. This does not establish long-run or deployed stability.
 - One earlier post-adjustment match transition measured below three seconds. The fresh final window recorded a 5,601 ms active-play gap with `P2028` followed by `ENETUNREACH`; persisted-state progress resumed after reloading the existing watched child. Sustained cadence is not established, and the 50-client p95 exceeded one second.
 - The WebSocket route is public and does not authenticate clients or restrict `Origin`; add deployment policy before exposing it beyond the demo.
-- `@google/genai` is present in server dependencies but unused in source. There is no Gemini commentary, Q&A, or moderation implementation.
+- There is no Gemini commentary or match Q&A implementation. Automatic moderation depends on a valid server-side Gemini key, network access, and available provider quota; without them, messages are queued privately for admin review.
 - The simulator is in-process. There is no distributed leader election or multi-instance coordination; run one backend instance for the demo.
 - The local REST load passed; the 50-client fan-out preserved ordering and delivery completeness but missed the one-second p95/max target. Neither check establishes production availability.
 

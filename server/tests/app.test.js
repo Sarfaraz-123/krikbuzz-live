@@ -43,6 +43,35 @@ describe('authentication and roles', () => {
     expect(await argon2.verify(create.mock.calls[0][0].data.passwordHash, 'a-long-enough-password')).toBe(true)
   })
 
+  it('validates email format before writing an account', async () => {
+    process.env.JWT_SECRET = secret
+    const create = vi.fn()
+    const app = createApp({ prismaProvider: () => ({ user: { create } }), simulatorStarter: vi.fn() })
+
+    const response = await request(app).post('/api/auth/signup').send({
+      email: 'not-an-email', name: 'Fan One', password: 'a-long-enough-password',
+    })
+
+    expect(response.status).toBe(400)
+    expect(create).not.toHaveBeenCalled()
+  })
+
+  it('returns HTTP 409 when a case-normalized email violates the unique constraint', async () => {
+    process.env.JWT_SECRET = secret
+    const create = vi.fn().mockRejectedValue(Object.assign(new Error('duplicate'), { code: 'P2002' }))
+    const app = createApp({ prismaProvider: () => ({ user: { create } }), simulatorStarter: vi.fn() })
+
+    const response = await request(app).post('/api/auth/signup').send({
+      email: ' FAN@Example.com ', name: 'Duplicate Fan', password: 'a-long-enough-password',
+    })
+
+    expect(response.status).toBe(409)
+    expect(response.body.error).toMatch(/already registered/i)
+    expect(create).toHaveBeenCalledWith({
+      data: expect.objectContaining({ email: 'fan@example.com', role: 'fan' }),
+    })
+  })
+
   it('does not let a signup request assign itself the admin role', async () => {
     const create = vi.fn()
     const app = createApp({

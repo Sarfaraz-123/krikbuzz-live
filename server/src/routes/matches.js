@@ -9,6 +9,7 @@ import { z } from 'zod'
 import { formatPredictionHistory, predictionBucketName, readLeaderboardRows } from '../services/predictions.js'
 import { publishMatchEvent } from '../services/ballBus.js'
 import { createChatRateLimiter } from '../services/chatRateLimit.js'
+import { createChatModerator } from '../services/chatModeration.js'
 
 const teamSelection = { id: true, name: true, code: true }
 const predictionSchema = z.object({
@@ -206,6 +207,7 @@ export function createMatchRouter({
   simulatorStarter = startSimulator,
   matchEventPublisher = publishMatchEvent,
   chatRateLimiter = createChatRateLimiter(),
+  chatModerator = createChatModerator(),
 }) {
   const router = Router()
 
@@ -470,6 +472,18 @@ export function createMatchRouter({
         retryAfterSeconds,
       })
     }
+
+    let decision
+    try {
+      decision = await chatModerator(parsed.data.text)
+    } catch {
+      decision = { decision: 'review', reason: 'provider_error' }
+    }
+    if (decision?.decision === 'abusive') {
+      throw new HttpError(422, 'Message was blocked by chat moderation')
+    }
+    const moderationStatus = decision?.decision === 'safe' ? 'approved' : 'pending'
+
     let row
     try {
       row = await prismaProvider().message.create({
@@ -477,7 +491,7 @@ export function createMatchRouter({
           matchId: req.params.id,
           userId: req.user.id,
           text: parsed.data.text,
-          moderationStatus: 'pending',
+          moderationStatus,
         },
         include: { user: { select: { id: true, name: true } } },
       })
@@ -486,6 +500,9 @@ export function createMatchRouter({
       throw error
     }
     const message = serializeChatMessage(row)
+    if (message.moderationStatus === 'approved') {
+      matchEventPublisher({ type: 'chat_message', matchId: req.params.id, message })
+    }
     return res.status(201).json({ message })
   }))
 

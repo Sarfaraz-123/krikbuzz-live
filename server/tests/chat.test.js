@@ -11,7 +11,10 @@ const stamp = new Date('2026-12-24T06:00:00.000Z')
 
 afterEach(() => vi.unstubAllEnvs())
 
-function makeApp({ rows = [], match = { id: 'demo' }, createMessage, chatRateLimiter } = {}) {
+function makeApp({
+  rows = [], match = { id: 'demo' }, createMessage, chatRateLimiter,
+  chatModerator = async () => ({ decision: 'review', reason: 'test_manual_queue' }),
+} = {}) {
   vi.stubEnv('JWT_SECRET', testSecret)
   const prisma = {
     match: { findUnique: vi.fn().mockImplementation(({ where }) => Promise.resolve(where.id === 'demo' ? match : null)) },
@@ -27,7 +30,7 @@ function makeApp({ rows = [], match = { id: 'demo' }, createMessage, chatRateLim
     },
   }
   const publisher = vi.fn()
-  const app = createApp({ prismaProvider: () => prisma, simulatorStarter: vi.fn(), matchEventPublisher: publisher, chatRateLimiter })
+  const app = createApp({ prismaProvider: () => prisma, simulatorStarter: vi.fn(), matchEventPublisher: publisher, chatRateLimiter, chatModerator })
   const tokenFor = (user) => jwt.sign({ sub: String(user.id) }, testSecret)
   return { app, prisma, publisher, token: tokenFor(fan), fanToken: tokenFor(fan), adminToken: tokenFor(admin) }
 }
@@ -120,6 +123,55 @@ describe('match chat APIs', () => {
     expect(order).toEqual(['persisted-pending'])
     expect(publisher).not.toHaveBeenCalled()
     expect(prisma.message.create).toHaveBeenCalledTimes(1)
+  })
+
+  it('automatically persists safe messages as approved and broadcasts only after persistence', async () => {
+    const order = []
+    const { app, prisma, publisher, fanToken } = makeApp({
+      chatModerator: async (text) => { order.push(`moderated:${text}`); return { decision: 'safe' } },
+      createMessage: async ({ data }) => {
+        order.push(`persisted:${data.moderationStatus}`)
+        return { id: 25, matchId: 'demo', text: data.text, moderationStatus: data.moderationStatus, createdAt: stamp, user: fan }
+      },
+    })
+    publisher.mockImplementation((event) => order.push(`broadcast:${event.message.moderationStatus}`))
+
+    const response = await request(app).post('/api/matches/demo/chat')
+      .set('Authorization', `Bearer ${fanToken}`).send({ text: 'Great shot, well played!' })
+
+    expect(response.status).toBe(201)
+    expect(response.body.message.moderationStatus).toBe('approved')
+    expect(order).toEqual(['moderated:Great shot, well played!', 'persisted:approved', 'broadcast:approved'])
+    expect(prisma.message.create).toHaveBeenCalledTimes(1)
+  })
+
+  it('blocks abusive content with HTTP 422 before persistence or broadcast', async () => {
+    const { app, prisma, publisher, fanToken } = makeApp({
+      chatModerator: vi.fn().mockResolvedValue({ decision: 'abusive' }),
+    })
+    const response = await request(app).post('/api/matches/demo/chat')
+      .set('Authorization', `Bearer ${fanToken}`).send({ text: 'abusive content' })
+
+    expect(response.status).toBe(422)
+    expect(response.body.error).toMatch(/blocked by chat moderation/i)
+    expect(prisma.message.create).not.toHaveBeenCalled()
+    expect(publisher).not.toHaveBeenCalled()
+  })
+
+  it('fails closed to admin review if the moderation provider fails', async () => {
+    const { app, prisma, publisher, fanToken } = makeApp({
+      chatModerator: vi.fn().mockRejectedValue(new Error('private provider detail')),
+    })
+    const response = await request(app).post('/api/matches/demo/chat')
+      .set('Authorization', `Bearer ${fanToken}`).send({ text: 'Needs a human review' })
+
+    expect(response.status).toBe(201)
+    expect(response.body.message.moderationStatus).toBe('pending')
+    expect(prisma.message.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ moderationStatus: 'pending' }),
+    }))
+    expect(publisher).not.toHaveBeenCalled()
+    expect(JSON.stringify(response.body)).not.toContain('private provider detail')
   })
 
   it('serves a bounded pending queue only to admins', async () => {

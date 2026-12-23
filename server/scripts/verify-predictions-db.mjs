@@ -79,7 +79,7 @@ try {
     include: { players: { orderBy: { battingOrder: 'asc' }, take: 2 } },
   })
   assert.equal(teams.length, 2, 'Two seeded teams are required')
-  assert.ok(teams[0].players.length >= 2 && teams[1].players.length >= 1, 'Seeded players are required')
+  assert.ok(teams[0].players.length >= 2 && teams[1].players.length >= 2, 'Two players per seeded team are required')
 
   const match = await prisma.match.create({
     data: { id: matchId, teamAId: teams[0].id, teamBId: teams[1].id, status: 'live', currentCycle: 1, lastSeq: 0 },
@@ -99,17 +99,29 @@ try {
   })
 
   const fans = await Promise.all([createFan(1), createFan(2), createFan(3)])
-  const app = createApp({ prismaProvider: () => prisma, simulatorStarter: async () => false })
+  const app = createApp({
+    prismaProvider: () => prisma,
+    simulatorStarter: async () => false,
+    chatModerator: async () => ({ decision: 'review', reason: 'verification_manual_queue' }),
+  })
   server = createServer(app)
   hub = createWebSocketHub({ server, prismaProvider: () => prisma })
   const origin = await startHttp(server)
 
-  const submit = (fan) => request(app).post(`/api/matches/${matchId}/predictions`)
+  const submit = (fan, innings = 1, over = 1, bucket = '6-10') => request(app).post(`/api/matches/${matchId}/predictions`)
     .set('Authorization', `Bearer ${fan.token}`)
-    .send({ innings: 1, over: 1, bucket: '6-10' })
+    .send({ innings, over, bucket })
   const simultaneous = await Promise.all([submit(fans[0]), submit(fans[0])])
   assert.deepEqual(simultaneous.map((response) => response.status).sort(), [201, 409])
   assert.equal((await submit(fans[1])).status, 201)
+  const sharedSignup = await request(app).post('/api/auth/signup').send({
+    email: `prediction-check-shared-${suffix}@example.invalid`,
+    name: 'Prediction and Chat Session',
+    password: `temporary-${suffix}`,
+  })
+  assert.equal(sharedSignup.status, 201, 'Shared fan account signup must succeed')
+  userIds.push(sharedSignup.body.user.id)
+  const sharedFan = { user: sharedSignup.body.user, token: sharedSignup.body.token }
 
   const socket = new WebSocket(`${origin.replace(/^http/, 'ws')}/ws?matchId=${matchId}&since=0`)
   const nextSocketMessage = messageQueue(socket)
@@ -148,6 +160,7 @@ try {
     await tx.match.update({ where: { id: matchId }, data: { lastSeq: 1 } })
     return { created }
   })
+  scoreboardState.seq = 1
   const locked = await submit(fans[2])
   assert.equal(locked.status, 409, 'An illegal first delivery must lock that over for a fan without a prior prediction')
 
@@ -178,6 +191,7 @@ try {
     })
     return { created, settlement }
   })
+  scoreboardState.seq = 7
 
   assert.equal(final.settlement.settledCount, 2)
   assert.equal(final.settlement.leaderboard.leaderboard.length, 2)
@@ -201,8 +215,127 @@ try {
   assert.equal(historyB.body.predictions[0].status, 'settled')
   assert.deepEqual(leaderboard.body.leaderboard.map((row) => row.rank), [1, 1])
 
+  async function startInnings({ cycle, number, battingTeam, bowlingTeam, players, previousInnings = null }) {
+    if (previousInnings) {
+      await prisma.innings.update({ where: { id: previousInnings.id }, data: { status: 'completed' } })
+    }
+    const nextInnings = await prisma.innings.create({
+      data: { matchId, cycle, number, battingTeamId: battingTeam.id, status: 'live' },
+    })
+    await prisma.match.update({
+      where: { id: matchId },
+      data: {
+        currentCycle: cycle,
+        lastSeq: scoreboardState.seq,
+        status: 'live',
+        simulatorState: {
+          cycle, inningsNumber: number, inningsId: nextInnings.id,
+          battingTeamId: battingTeam.id, bowlingTeamId: bowlingTeam.id,
+          target: null, runs: 0, wickets: 0, legalBalls: 0,
+          strikerId: players[0].id, nonStrikerId: players[1].id,
+          bowlerId: bowlingTeam.players[0].id,
+        },
+      },
+    })
+    return nextInnings
+  }
+
+  async function playOver({ innings: currentInnings, cycle, number, battingTeam, bowlingTeam, runsPerBall }) {
+    const fromSeq = scoreboardState.seq
+    const finalRuns = runsPerBall.reduce((sum, runs) => sum + runs, 0)
+    const settled = await prisma.$transaction(async (tx) => {
+      const created = []
+      let inningsRuns = 0
+      for (let index = 0; index < runsPerBall.length; index += 1) {
+        const runs = runsPerBall[index]
+        inningsRuns += runs
+        const data = {
+          matchId, seq: fromSeq + index + 1, cycle, inningsId: currentInnings.id,
+          overNumber: 1, ballNumber: index + 1,
+          strikerId: battingTeam.players[0].id, nonStrikerId: battingTeam.players[1].id,
+          bowlerId: bowlingTeam.players[0].id, batRuns: runs, extras: 0,
+          extraType: null, isLegal: true, isWicket: false,
+          inningsRuns, inningsWickets: 0, legalBalls: index + 1,
+        }
+        const row = await tx.ball.create({ data })
+        created.push(serializeBallEvent({
+          ...row,
+          striker: { id: data.strikerId, name: battingTeam.players[0].name },
+          nonStriker: { id: data.nonStrikerId, name: battingTeam.players[1].name },
+          bowler: { id: data.bowlerId, name: bowlingTeam.players[0].name },
+        }, cycle))
+      }
+      await tx.innings.update({ where: { id: currentInnings.id }, data: { runs: finalRuns, legalBalls: runsPerBall.length } })
+      const lastSeq = fromSeq + runsPerBall.length
+      await tx.match.update({ where: { id: matchId }, data: { lastSeq } })
+      const settlement = await settleOverPredictions(tx, {
+        matchId, inningsId: currentInnings.id, cycle, innings: number, overNumber: 1,
+      })
+      return { created, settlement, lastSeq }
+    })
+    scoreboardState.seq = settled.lastSeq
+    for (const ballEvent of settled.created) publishBall(ballEvent)
+    publishMatchEvent({ ...settled.settlement.leaderboard, lastSeq: settled.lastSeq })
+    const frames = []
+    for (let index = 0; index < settled.created.length + 1; index += 1) frames.push(await nextSocketMessage())
+    assert.deepEqual(frames.filter((frame) => frame.type === 'ball').map((frame) => frame.seq),
+      settled.created.map((ballEvent) => ballEvent.seq))
+    assert.equal(frames.at(-1).type, 'leaderboard_update')
+    assert.equal(frames.at(-1).cycle, cycle)
+    assert.equal(frames.at(-1).innings, number)
+    return settled
+  }
+
+  const secondInnings = await startInnings({
+    cycle: 1, number: 2, battingTeam: teams[1], bowlingTeam: teams[0], players: teams[1].players,
+    previousInnings: innings,
+  })
+  assert.equal((await submit(fans[0], 2, 1, '0-5')).status, 201, 'Prediction should open for the second innings')
+  assert.equal((await submit(sharedFan, 2, 1, '0-5')).status, 201, 'The signed-in fan session should also work for predictions')
+  const sharedChat = await request(app).post(`/api/matches/${matchId}/chat`)
+    .set('Authorization', `Bearer ${sharedFan.token}`)
+    .send({ text: 'Temporary shared-session chat check' })
+  assert.equal(sharedChat.status, 201, 'The same fan token should work for chat')
+  assert.equal(sharedChat.body.message.moderationStatus, 'pending', 'The controlled verifier must keep chat private')
+  const publicChat = await request(app).get(`/api/matches/${matchId}/chat?afterId=0&limit=100`)
+  assert.equal(publicChat.status, 200)
+  assert.equal(publicChat.body.messages.some((message) => message.id === sharedChat.body.message.id), false,
+    'Pending shared-session chat must not appear publicly')
+  const secondInningsSettlement = await playOver({
+    innings: secondInnings, cycle: 1, number: 2, battingTeam: teams[1], bowlingTeam: teams[0], runsPerBall: [2, 2, 2, 2, 2, 2],
+  })
+  assert.equal(secondInningsSettlement.settlement.settledCount, 2)
+  assert.equal(secondInningsSettlement.settlement.leaderboard.cycle, 1)
+  assert.equal(secondInningsSettlement.settlement.leaderboard.innings, 2)
+
+  const nextCycleInnings = await startInnings({
+    cycle: 2, number: 1, battingTeam: teams[0], bowlingTeam: teams[1], players: teams[0].players,
+    previousInnings: secondInnings,
+  })
+  assert.equal((await submit(fans[0], 1, 1, '11+')).status, 201, 'Prediction history must remain usable after a cycle transition')
+  assert.equal((await submit(sharedFan, 1, 1, '11+')).status, 201, 'The shared fan session should remain usable after a cycle transition')
+  const nextCycleSettlement = await playOver({
+    innings: nextCycleInnings, cycle: 2, number: 1, battingTeam: teams[0], bowlingTeam: teams[1], runsPerBall: [3, 3, 3, 3, 3, 3],
+  })
+  assert.equal(nextCycleSettlement.settlement.settledCount, 2)
+
+  const historyAcrossCycles = await request(app).get(`/api/matches/${matchId}/predictions`)
+    .set('Authorization', `Bearer ${fans[0].token}`)
+  const sharedHistoryAcrossCycles = await request(app).get(`/api/matches/${matchId}/predictions`)
+    .set('Authorization', `Bearer ${sharedFan.token}`)
+  const leaderboardAcrossCycles = await request(app).get(`/api/matches/${matchId}/leaderboard`)
+  assert.equal(historyAcrossCycles.status, 200)
+  assert.equal(sharedHistoryAcrossCycles.status, 200)
+  assert.deepEqual(historyAcrossCycles.body.predictions.map((prediction) => `${prediction.cycle}:${prediction.innings}`).sort(), ['1:1', '1:2', '2:1'])
+  assert.deepEqual(sharedHistoryAcrossCycles.body.predictions.map((prediction) => `${prediction.cycle}:${prediction.innings}`).sort(), ['1:2', '2:1'])
+  assert.deepEqual(historyAcrossCycles.body.predictions.map((prediction) => prediction.status), ['settled', 'settled', 'settled'])
+  assert.equal(historyAcrossCycles.body.predictions.find((prediction) => prediction.cycle === 2)?.points, 10)
+  assert.equal(leaderboardAcrossCycles.status, 200)
+  assert.equal(leaderboardAcrossCycles.body.leaderboard.find((entry) => entry.user.id === fans[0].user.id)?.points, 20)
+  assert.equal(leaderboardAcrossCycles.body.leaderboard.find((entry) => entry.user.id === sharedFan.user.id)?.points, 10)
+
   socket.close()
-  console.log('Live prediction DB verification passed: concurrent duplicate prevention, over locking, settlement, history, tied leaderboard, and post-commit WebSocket event.')
+  console.log('Live Day 3 DB verification passed: one signed-in fan token worked for predictions and chat; pending chat stayed private; concurrent duplicate prevention and illegal-ball locking held; settlement/history and realtime leaderboard updates remained correct across innings and cycles.')
 } finally {
   if (hub) await hub.close()
   if (server?.listening) await new Promise((resolve) => server.close(resolve))

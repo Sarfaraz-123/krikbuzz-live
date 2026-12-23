@@ -249,11 +249,14 @@ describe('simulator delivery publication', () => {
     }
     const inningsUpdates = []
     const tx = {
-      $queryRaw: vi.fn().mockImplementation(async () => [{
-        id: 'demo', teamAId: 1, teamBId: 2, currentCycle: match.currentCycle, lastSeq: match.lastSeq,
-        status: match.status, simulatorState: match.simulatorState,
-        teamAName: 'India', teamBName: 'Australia',
-      }]),
+      $queryRaw: vi.fn().mockImplementation(async (strings) => {
+        if (strings.join('').includes('UPDATE "Prediction"')) return []
+        return [{
+          id: 'demo', teamAId: 1, teamBId: 2, currentCycle: match.currentCycle, lastSeq: match.lastSeq,
+          status: match.status, simulatorState: match.simulatorState,
+          teamAName: 'India', teamBName: 'Australia',
+        }]
+      }),
       match: {
         findUnique: vi.fn().mockImplementation(async () => match),
         update: vi.fn().mockImplementation(async ({ data }) => Object.assign(match, data)),
@@ -268,6 +271,7 @@ describe('simulator delivery publication', () => {
           : [{ id: 21, battingOrder: 1, isBowler: true }, { id: 22, battingOrder: 2, isBowler: false }]),
       },
       ball: {
+        aggregate: vi.fn().mockResolvedValue({ _sum: { batRuns: 1, extras: 0 } }),
         create: vi.fn().mockImplementation(async ({ data }) => ({
           ...data,
           createdAt: new Date('2026-12-23T00:00:00.000Z'),
@@ -276,6 +280,7 @@ describe('simulator delivery publication', () => {
           bowler: { id: data.bowlerId, name: `Player ${data.bowlerId}` },
         })),
       },
+      prediction: { updateMany: vi.fn().mockResolvedValue({ count: 0 }) },
     }
     const prisma = {
       match: { findUnique: vi.fn().mockResolvedValue(match) },
@@ -300,6 +305,10 @@ describe('simulator delivery publication', () => {
     expect(events[0]).toMatchObject({ seq: 10, cycle: 1, innings: 2, totalRuns: 10 })
     expect(match).toMatchObject({ status: 'completed', currentCycle: 1, lastSeq: 10 })
     expect(inningsUpdates.at(-1)).toMatchObject({ status: 'completed', result: 'Australia won by 10 wickets' })
+    expect(tx.ball.aggregate).toHaveBeenCalledWith({
+      where: { inningsId: 20, overNumber: 20 }, _sum: { batRuns: true, extras: true },
+    })
+    expect(tx.$queryRaw.mock.calls.some(([strings]) => strings.join('').includes('UPDATE "Prediction"'))).toBe(true)
     expect(tx.innings.create).not.toHaveBeenCalled()
 
     await vi.advanceTimersByTimeAsync(1_999)

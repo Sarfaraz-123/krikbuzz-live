@@ -5,8 +5,15 @@ import { readMatchInterval, startSimulator } from '../simulator/runner.js'
 import { serializeBallEvent } from '../services/ballEvent.js'
 import { parseSequence } from '../services/sequence.js'
 import { measureDatabaseOperation, runMeasuredTransaction } from '../diagnostics.js'
+import { z } from 'zod'
+import { predictionBucketName } from '../services/predictions.js'
 
 const teamSelection = { id: true, name: true, code: true }
+const predictionSchema = z.object({
+  innings: z.number().int().min(1).max(2),
+  over: z.number().int().min(1).max(20),
+  bucket: z.enum(['0-5', '6-10', '11+']),
+}).strict()
 
 function readSnapshot(prismaProvider, callback, { operation, requestId, matchId = null }) {
   return runMeasuredTransaction(prismaProvider(), callback, {
@@ -299,6 +306,73 @@ export function createMatchRouter({ prismaProvider, simulatorStarter = startSimu
       createdAt: new Date(row.createdAt),
     }))
     return res.json({ balls })
+  }))
+
+  router.post('/:id/predictions', requireAuth(prismaProvider), asyncHandler(async (req, res) => {
+    const parsed = predictionSchema.safeParse(req.body)
+    if (!parsed.success) throw new HttpError(400, 'Invalid prediction request', parsed.error.issues)
+    const input = parsed.data
+
+    try {
+      const prediction = await runMeasuredTransaction(prismaProvider(), async (tx) => {
+        // This row lock serializes a prediction with simulator delivery commits.
+        const matches = await measureDatabaseOperation(() => tx.$queryRaw`
+          SELECT "id", "currentCycle", "status", "simulatorState"
+          FROM "Match"
+          WHERE "id" = ${req.params.id}
+          FOR UPDATE
+        `, { operation: 'prediction.submit', requestId: req.diagnosticRequestId, matchId: req.params.id, step: 'match_lock' })
+        const match = matches[0]
+        if (!match) throw new HttpError(404, 'Match not found')
+        if (match.status !== 'live') throw new HttpError(409, 'Prediction window is closed')
+
+        const state = match.simulatorState
+        if (!state || state.cycle !== match.currentCycle || state.inningsNumber !== input.innings || !state.inningsId) {
+          throw new HttpError(409, 'Prediction is not for the active innings')
+        }
+        const innings = await tx.innings.findUnique({
+          where: { id: state.inningsId },
+          select: { id: true, matchId: true, cycle: true, number: true, status: true },
+        })
+        if (!innings || innings.matchId !== match.id || innings.cycle !== match.currentCycle || innings.number !== input.innings || innings.status !== 'live') {
+          throw new HttpError(409, 'Prediction window is closed')
+        }
+
+        const currentOver = Math.floor(state.legalBalls / 6) + 1
+        const currentOverStarted = await tx.ball.findFirst({
+          where: { inningsId: innings.id, overNumber: currentOver },
+          select: { id: true },
+        })
+        const openOver = currentOverStarted ? currentOver + 1 : currentOver
+        if (input.over !== openOver || openOver > 20) {
+          throw new HttpError(409, 'Predictions are accepted only before the next over starts')
+        }
+
+        return tx.prediction.create({
+          data: {
+            userId: req.user.id,
+            inningsId: innings.id,
+            overNumber: input.over,
+            bucket: predictionBucketName(input.bucket),
+          },
+          select: { id: true, bucket: true, points: true, settledAt: true },
+        })
+      }, { operation: 'prediction.submit', requestId: req.diagnosticRequestId, matchId: req.params.id })
+
+      return res.status(201).json({
+        prediction: {
+          id: prediction.id,
+          innings: input.innings,
+          over: input.over,
+          bucket: input.bucket,
+          points: prediction.points,
+          settled: prediction.settledAt !== null,
+        },
+      })
+    } catch (error) {
+      if (error?.code === 'P2002') throw new HttpError(409, 'A prediction for this over already exists')
+      throw error
+    }
   }))
 
   router.get('/:id', asyncHandler(async (req, res) => {

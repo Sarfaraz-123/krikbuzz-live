@@ -2,6 +2,7 @@ import { getPrismaClient } from '../db/client.js'
 import { logSafeError } from '../logging.js'
 import { publishBall } from '../services/ballBus.js'
 import { serializeBallEvent } from '../services/ballEvent.js'
+import { settleOverPredictions } from '../services/predictions.js'
 import { createRequestId, logDiagnostic, measureDatabaseOperation, monotonicNow, monotonicNs, runMeasuredTransaction } from '../diagnostics.js'
 import { applyDelivery } from './scoring.js'
 import { createInningsState } from './state.js'
@@ -226,6 +227,14 @@ async function persistNextDelivery(matchId, deliveryPicker, playerNames, players
         matchCompleted = true
         matchStatus = 'completed'
       }
+    }
+
+    if (score.overComplete || score.inningsComplete) {
+      await measureDatabaseOperation(() => settleOverPredictions(tx, {
+        inningsId: state.inningsId,
+        overNumber: score.overNumber,
+        inningsComplete: score.inningsComplete,
+      }), { operation: 'simulator.delivery', operationId, step: 'prediction_settlement', matchId })
     }
 
     await measureDatabaseOperation(() => tx.match.update({

@@ -1,24 +1,54 @@
-import { ArrowRight, CircleDot, Flag, Gauge } from 'lucide-react'
+import { useEffect, useState } from 'react'
+import { ArrowRight, CircleDot, Flag, Gauge, Trophy } from 'lucide-react'
 import { chaseSummary } from '../lib/cricket.js'
 import { StatusIndicator } from './StatusIndicator.jsx'
 
+const streamLabels = {
+  connecting: 'Stream connecting',
+  synchronizing: 'Stream syncing',
+  connected: 'Stream connected',
+  reconnecting: 'Stream reconnecting',
+  disconnected: 'Stream disconnected',
+  error: 'Stream error',
+}
+
 function TeamScore({ team, innings, active }) {
-  if (!innings) {
-    return (
-      <div className="team-score team-score-empty">
-        <span className="team-score-identity"><span>{team.code}</span><small>{team.name}</small></span>
-        <span className="team-score-value">Yet to bat</span>
-      </div>
-    )
-  }
   return (
-    <div className={`team-score${active ? ' team-score-active' : ''}`}>
+    <div className={`team-score${active ? ' team-score-active' : ''}${!innings ? ' team-score-empty' : ''}`}>
+      <span className="team-score-mark" aria-hidden="true">{team.code}</span>
       <span className="team-score-identity">
-        <span>{team.code}</span>
-        <small>{team.name}</small>
+        <strong>{team.name}</strong>
       </span>
-      <strong className="team-score-value">{innings.runs}/{innings.wickets}</strong>
-      <span className="team-score-overs">{innings.overs} <small>overs</small></span>
+      {innings ? (
+        <>
+          <strong className="team-score-value">{innings.runs}/{innings.wickets}</strong>
+          <span className="team-score-overs">{innings.overs} <small>overs</small></span>
+        </>
+      ) : <span className="team-score-value">Yet to bat</span>}
+    </div>
+  )
+}
+
+function useCycleCountdown(nextCycleAt, finished) {
+  const [now, setNow] = useState(() => Date.now())
+  useEffect(() => {
+    if (!finished || !nextCycleAt) return undefined
+    const timer = setInterval(() => setNow(Date.now()), 1_000)
+    return () => clearInterval(timer)
+  }, [finished, nextCycleAt])
+
+  if (!finished || !nextCycleAt) return null
+  const deadline = Date.parse(nextCycleAt)
+  if (!Number.isFinite(deadline)) return null
+  return Math.max(0, Math.ceil((deadline - now) / 1_000))
+}
+
+function Metric({ icon: Icon, label, value }) {
+  return (
+    <div className="metric" role="group" aria-label={`${label}: ${value}`}>
+      <Icon size={17} aria-hidden="true" />
+      <span>{label}</span>
+      <strong>{value}</strong>
     </div>
   )
 }
@@ -28,6 +58,10 @@ export function Scoreboard({ match, scorecard, connectionStatus = 'disconnected'
   const finished = match.status === 'completed'
   const chase = finished ? null : chaseSummary(current)
   const inningsByTeam = new Map(scorecard.innings.map((innings) => [innings.battingTeam.id, innings]))
+  const countdown = useCycleCountdown(match.nextCycleAt, finished)
+  const progress = chase && current.target > 0
+    ? Math.min(100, (current.runs / current.target) * 100)
+    : null
 
   return (
     <section className="scoreboard panel" aria-labelledby="scoreboard-heading">
@@ -36,12 +70,17 @@ export function Scoreboard({ match, scorecard, connectionStatus = 'disconnected'
           <p className="eyebrow">MATCH CENTRE <span>·</span> CYCLE {match.currentCycle}</p>
           <h2 id="scoreboard-heading">{finished ? 'Final scoreboard' : 'Live scoreboard'}</h2>
         </div>
-        <StatusIndicator status={finished ? 'completed' : connectionStatus} />
+        <div className="scoreboard-statuses" aria-label="Match and stream status">
+          <StatusIndicator status={finished ? 'completed' : 'live'} label={finished ? 'Match completed' : 'Match live'} compact />
+          <StatusIndicator status={connectionStatus} label={streamLabels[connectionStatus] ?? `Stream ${connectionStatus}`} compact />
+        </div>
       </div>
 
       <div className="match-score-layout">
         <div className="match-score-main">
-          <p className="innings-label">{current?.number === 2 ? '2nd' : '1st'} innings <span>·</span> {current?.battingTeam.name}{finished ? '' : ' batting'}</p>
+          <p className="innings-label">
+            {current?.number === 2 ? '2nd' : '1st'} innings <span>·</span> {current?.battingTeam.name}{finished ? '' : ' batting'}
+          </p>
           <div className="hero-scoreline">
             <div>
               <span className="hero-team-code">{current?.battingTeam.code ?? '—'}</span>
@@ -49,34 +88,36 @@ export function Scoreboard({ match, scorecard, connectionStatus = 'disconnected'
             </div>
             <span className="hero-overs">{current?.overs ?? '—'} <span>overs</span></span>
           </div>
-          <p className="score-result" aria-live="polite">
-            {finished ? current?.result || 'Match completed' : chase
-              ? `${chase.runsRequired} runs needed from ${chase.legalBallsRemaining} legal balls`
-              : 'Match in progress'}
+          <p className={`score-result${finished ? ' score-result-finished' : ''}`} aria-live="polite">
+            {finished && <Trophy size={17} aria-hidden="true" />}
+            <span>{finished ? current?.result || 'Match completed' : chase
+              ? `${current.battingTeam.name} need ${chase.runsRequired} ${chase.runsRequired === 1 ? 'run' : 'runs'} from ${chase.legalBallsRemaining} balls`
+              : 'Match in progress'}</span>
           </p>
-        </div>
-
-        <div className="score-metrics" aria-label="Current innings statistics">
-          <div className="metric">
-            <Gauge size={17} aria-hidden="true" />
-            <span>Current run rate</span>
-            <strong>{current?.runRate?.toFixed(2) ?? '—'}</strong>
-          </div>
-          {chase && (
-            <>
-              <div className="metric">
-                <Flag size={17} aria-hidden="true" />
-                <span>Target</span>
-                <strong>{current.target}</strong>
+          {countdown !== null && (
+            <p className="cycle-countdown" role="timer" aria-live="off">
+              {countdown > 0 ? `Next match starts in ${countdown} ${countdown === 1 ? 'second' : 'seconds'}` : 'Next match starting…'}
+            </p>
+          )}
+          {chase && progress !== null && (
+            <div className="chase-progress-wrap">
+              <div className="chase-progress-label"><span>Target progress</span><strong>{current.runs} / {current.target} runs</strong></div>
+              <div className="chase-progress" role="progressbar" aria-label="Runs toward target" aria-valuemin="0" aria-valuemax={current.target} aria-valuenow={Math.min(current.runs, current.target)}>
+                <span style={{ width: `${progress}%` }} />
               </div>
-              <div className="metric">
-                <ArrowRight size={17} aria-hidden="true" />
-                <span>Required rate</span>
-                <strong>{chase.requiredRunRate?.toFixed(2) ?? '—'}</strong>
-              </div>
-            </>
+            </div>
           )}
         </div>
+
+        {((current && !finished) || chase) && <div className={`score-metrics${!chase ? ' score-metrics-single' : ''}`} aria-label="Current innings statistics">
+          {current && !finished && <Metric icon={Gauge} label="CRR · Current run rate" value={current.runRate.toFixed(2)} />}
+          {chase && (
+            <>
+              <Metric icon={Flag} label="Target" value={current.target} />
+              {chase.requiredRunRate != null && <Metric icon={ArrowRight} label="RRR · Required run rate" value={chase.requiredRunRate.toFixed(2)} />}
+            </>
+          )}
+        </div>}
       </div>
 
       <div className="innings-comparison" aria-label="Both teams innings scores">
@@ -93,4 +134,3 @@ export function Scoreboard({ match, scorecard, connectionStatus = 'disconnected'
     </section>
   )
 }
-

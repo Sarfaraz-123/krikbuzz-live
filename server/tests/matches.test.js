@@ -103,8 +103,88 @@ describe('match read APIs', () => {
       scoreboard: { runs: 5, legalBalls: 3, runRate: 10 },
     })
     expect(tx.innings.findMany).toHaveBeenCalledWith(expect.objectContaining({
-      where: { matchId: 'demo', cycle: 1 },
+      where: { matchId: 'demo', cycle: { lte: 1 } },
+      orderBy: [{ cycle: 'desc' }, { number: 'desc' }],
+      take: 42,
     }))
+  })
+
+  it('returns authoritative prior-cycle results and the current cycle deadline', async () => {
+    const priorFirst = inningsFixture({
+      id: 11, cycle: 1, number: 1, battingTeamId: 1, battingTeam: team(1, 'India', 'IND'),
+      runs: 168, wickets: 7, legalBalls: 120, status: 'completed', result: 'India set a target of 169',
+      completedAt: new Date('2026-12-22T11:50:00.000Z'),
+    })
+    const priorSecond = inningsFixture({
+      id: 12, cycle: 1, number: 2, battingTeamId: 2, battingTeam: team(2, 'Australia', 'AUS'),
+      runs: 151, wickets: 10, legalBalls: 114, target: 169, status: 'completed',
+      result: 'India won by 17 runs', completedAt: new Date('2026-12-22T12:00:00.000Z'),
+    })
+    const current = inningsFixture({
+      id: 21, cycle: 2, number: 1, battingTeamId: 2, battingTeam: team(2, 'Australia', 'AUS'),
+      runs: 0, wickets: 0, legalBalls: 0,
+    })
+    const match = matchFixture({ currentCycle: 2 })
+    const tx = {
+      match: { findUnique: vi.fn().mockResolvedValue(match) },
+      innings: { findMany: vi.fn().mockResolvedValue([current, priorSecond, priorFirst]) },
+    }
+    const { app } = makeApp(tx)
+
+    const response = await request(app).get('/api/matches/demo')
+
+    expect(response.status).toBe(200)
+    expect(response.body).toMatchObject({
+      currentCycle: 2,
+      nextCycleAt: null,
+      innings: [{ id: 21, cycle: 2, number: 1 }],
+      recentCycleSummaries: [{
+        cycle: 1,
+        status: 'completed',
+        result: 'India won by 17 runs',
+        innings: [
+          { number: 1, battingTeam: { code: 'IND' }, runs: 168, wickets: 7, overs: '20.0' },
+          { number: 2, battingTeam: { code: 'AUS' }, runs: 151, wickets: 10, overs: '19.0' },
+        ],
+      }],
+    })
+    expect(response.body.recentCycleSummaries[0].completedAt).toBe('2026-12-22T12:00:00.000Z')
+  })
+
+  it('does not emit a partial lifecycle summary if a bounded history page splits a cycle', async () => {
+    const current = inningsFixture({ id: 21, cycle: 2 })
+    const onlyPreviousFinalInnings = inningsFixture({
+      id: 12, cycle: 1, number: 2, battingTeamId: 2, battingTeam: team(2, 'Australia', 'AUS'),
+      status: 'completed', result: 'India won by 17 runs',
+    })
+    const tx = {
+      match: { findUnique: vi.fn().mockResolvedValue(matchFixture({ currentCycle: 2 })) },
+      innings: { findMany: vi.fn().mockResolvedValue([current, onlyPreviousFinalInnings]) },
+    }
+    const { app } = makeApp(tx)
+
+    const response = await request(app).get('/api/matches/demo')
+
+    expect(response.status).toBe(200)
+    expect(response.body.recentCycleSummaries).toEqual([])
+  })
+
+  it('derives the completed-cycle countdown from the persisted completion time', async () => {
+    const completedAt = new Date('2026-12-22T12:00:00.000Z')
+    const first = inningsFixture({ number: 1, status: 'completed', completedAt })
+    const second = inningsFixture({ number: 2, battingTeamId: 2, battingTeam: team(2, 'Australia', 'AUS'),
+      status: 'completed', result: 'Match tied', completedAt })
+    const tx = {
+      match: { findUnique: vi.fn().mockResolvedValue(matchFixture({ status: 'completed' })) },
+      innings: { findMany: vi.fn().mockResolvedValue([second, first]) },
+    }
+    const { app } = makeApp(tx)
+
+    const response = await request(app).get('/api/matches/demo')
+
+    expect(response.status).toBe(200)
+    expect(Date.parse(response.body.nextCycleAt) - completedAt.getTime()).toBeGreaterThanOrEqual(1_000)
+    expect(Date.parse(response.body.nextCycleAt) - completedAt.getTime()).toBeLessThanOrEqual(3_000)
   })
 
   it('keeps a completed match on its final innings and exposes the persisted result', async () => {

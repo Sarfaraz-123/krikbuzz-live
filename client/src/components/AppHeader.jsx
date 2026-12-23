@@ -1,4 +1,4 @@
-import { Activity, ChevronRight, Radio } from 'lucide-react'
+import { Activity, Radio } from 'lucide-react'
 import { Link, NavLink } from 'react-router-dom'
 
 export function AppHeader() {
@@ -6,7 +6,7 @@ export function AppHeader() {
     <header className="app-header">
       <div className="header-inner">
         <Link className="brand" to="/matches" aria-label="Krikbuzz Live home">
-          <span className="brand-mark"><Radio size={20} strokeWidth={2.5} aria-hidden="true" /></span>
+          <span className="brand-mark"><Radio size={19} strokeWidth={2.5} aria-hidden="true" /></span>
           <span className="brand-name">krikbuzz<span>live</span></span>
         </Link>
         <nav aria-label="Main navigation">
@@ -14,7 +14,7 @@ export function AppHeader() {
             <Activity size={16} aria-hidden="true" /> Matches
           </NavLink>
         </nav>
-        <div className="header-context"><span>INDIA AI OPEN 2026</span><ChevronRight size={14} aria-hidden="true" /> ROUND 2</div>
+        <span className="header-context">INDIA AI OPEN 2026 <span>·</span> ROUND 2</span>
       </div>
     </header>
   )

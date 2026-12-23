@@ -1,7 +1,7 @@
 import { Router } from 'express'
 import { requireAuth, requireRole } from '../middleware/auth.js'
 import { asyncHandler, HttpError } from '../errors.js'
-import { startSimulator } from '../simulator/runner.js'
+import { readMatchInterval, startSimulator } from '../simulator/runner.js'
 import { serializeBallEvent } from '../services/ballEvent.js'
 import { parseSequence } from '../services/sequence.js'
 
@@ -39,6 +39,21 @@ function formatInningsScore(innings, match) {
     runRate: ratePerOver(innings.runs, innings.legalBalls),
     target: innings.target,
     result: innings.result,
+    completedAt: innings.completedAt,
+  }
+}
+
+function formatCycleSummary(innings, match) {
+  const ordered = [...innings].sort((a, b) => a.number - b.number)
+  const firstInnings = ordered.find((item) => item.number === 1)
+  const finalInnings = ordered.find((item) => item.number === 2)
+  if (!firstInnings || finalInnings?.status !== 'completed' || !finalInnings.result) return null
+  return {
+    cycle: finalInnings.cycle,
+    status: 'completed',
+    result: finalInnings.result,
+    completedAt: finalInnings.completedAt,
+    innings: ordered.map((item) => formatInningsScore(item, match)),
   }
 }
 
@@ -66,6 +81,11 @@ function formatMatch(match, includeInnings = false) {
       .filter((innings) => innings.cycle === match.currentCycle)
       .sort((a, b) => a.number - b.number)
       .map((innings) => formatInningsScore(innings, match))
+    response.recentCycleSummaries = match.recentCycleSummaries ?? []
+    const completion = response.innings.find((innings) => innings.number === 2 && innings.status === 'completed' && innings.completedAt)
+    response.nextCycleAt = completion
+      ? new Date(new Date(completion.completedAt).getTime() + readMatchInterval()).toISOString()
+      : null
   }
   return response
 }
@@ -240,11 +260,24 @@ export function createMatchRouter({ prismaProvider, simulatorStarter = startSimu
       })
       if (!match) throw new HttpError(404, 'Match not found')
       const innings = await tx.innings.findMany({
-        where: { matchId: match.id, cycle: match.currentCycle },
-        orderBy: { number: 'desc' },
+        where: { matchId: match.id, cycle: { lte: match.currentCycle } },
+        orderBy: [{ cycle: 'desc' }, { number: 'desc' }],
+        take: 42,
         include: { battingTeam: { select: teamSelection } },
       })
-      return { ...match, innings }
+      const currentInnings = innings.filter((item) => item.cycle === match.currentCycle)
+      const previousByCycle = new Map()
+      for (const item of innings) {
+        if (item.cycle >= match.currentCycle) continue
+        const cycleInnings = previousByCycle.get(item.cycle) ?? []
+        cycleInnings.push(item)
+        previousByCycle.set(item.cycle, cycleInnings)
+      }
+      const recentCycleSummaries = [...previousByCycle.values()]
+        .map((cycleInnings) => formatCycleSummary(cycleInnings, match))
+        .filter(Boolean)
+        .sort((a, b) => b.cycle - a.cycle)
+      return { ...match, innings: currentInnings, recentCycleSummaries }
     })
 
     return res.json(formatMatch(result, true))

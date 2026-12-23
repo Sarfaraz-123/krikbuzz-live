@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { ApiError, createApiClient, createWebSocketUrl } from './api.js'
-import { scorecardFixtures } from '../data/fixtures.js'
+import { matchDetailFixtures, scorecardFixtures } from '../data/fixtures.js'
 
 function response(body, { ok = true, status = 200, json = true } = {}) {
   return {
@@ -85,5 +85,36 @@ describe('frontend API client', () => {
     const fixture = structuredClone(scorecardFixtures.get('demo'))
     const client = createApiClient({ fetchImpl: vi.fn().mockResolvedValue(response(fixture)) })
     await expect(client.getScorecard('demo')).resolves.toEqual(fixture)
+  })
+
+  it('accepts persisted lifecycle metadata and rejects malformed prior-cycle summaries', async () => {
+    const completed = matchDetailFixtures.get('demo-classic')
+    const detail = {
+      ...completed,
+      nextCycleAt: '2026-12-22T18:45:02.000Z',
+      recentCycleSummaries: [{
+        cycle: 0,
+        status: 'completed',
+        result: 'India won by 17 runs',
+        completedAt: '2026-12-22T18:45:00.000Z',
+        innings: completed.innings,
+      }],
+    }
+    const validClient = createApiClient({ fetchImpl: vi.fn().mockResolvedValue(response(detail)) })
+    await expect(validClient.getMatch('demo-classic')).resolves.toEqual(detail)
+
+    const legacySummaryClient = createApiClient({ fetchImpl: vi.fn().mockResolvedValue(response({
+      ...detail,
+      recentCycleSummaries: [{ ...detail.recentCycleSummaries[0], completedAt: null }],
+    })) })
+    await expect(legacySummaryClient.getMatch('demo-classic')).resolves.toMatchObject({
+      recentCycleSummaries: [{ completedAt: null }],
+    })
+
+    const invalidClient = createApiClient({ fetchImpl: vi.fn().mockResolvedValue(response({
+      ...detail,
+      recentCycleSummaries: [{ ...detail.recentCycleSummaries[0], innings: [{ number: 1 }] }],
+    })) })
+    await expect(invalidClient.getMatch('demo-classic')).rejects.toMatchObject({ code: 'invalid_response' })
   })
 })

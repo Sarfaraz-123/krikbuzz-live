@@ -2,35 +2,73 @@
 
 :root {
   font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  color: #17231d;
-  background: #f5f7f5;
+  color: var(--text);
+  background: var(--page);
   font-synthesis: none;
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   font-optical-sizing: auto;
   font-weight: 400;
-  --page: #f5f7f5;
-  --surface: #ffffff;
-  --surface-soft: #f8faf8;
-  --text: #17231d;
-  --muted: #68756d;
-  --muted-light: #8d9991;
-  --line: #e4eae5;
-  --green: #19764b;
-  --green-dark: #105d3b;
-  --green-soft: #e8f4ec;
-  --amber: #9b621a;
-  --amber-soft: #fff3dc;
-  --red: #b3423c;
-  --red-soft: #fff0ed;
-  --shadow: 0 12px 35px rgba(21, 48, 32, 0.045);
+
+  --brand: #0D9488;
+  --brand-hover: #0F766E;
+  --nav-bg: #102D32;
+  --surface-dark: #1C4146;
+  --surface-highlight: #E6F4F2;
+  --page: #F1F5F4;
+  --surface: #FFFFFF;
+  --text: #18212B;
+  --muted: #64748B;
+  --line: #DDE5E3;
+  --on-dark: #FFFFFF;
+  --on-dark-muted: #A7C5C4;
+  --dark-border: #31545A;
+  --accent-on-dark: #A7C5C4;
+  --brand-ink: #18212B;
+  --accent-border: #4B8B86;
+  --accent-contrast: #FFFFFF;
+  --live: #10B981;
+  --four: #047857;
+  --six: #2563EB;
+  --wicket: #DC2626;
+  --extra: #D97706;
+  --extra-ink: #1F1200;
+  --result: #FFFBEB;
+  --result-border: #FDE68A;
+
+  --slate-50: #FFFFFF;
+  --slate-100: #F1F5F4;
+  --slate-200: #DDE5E3;
+  --slate-300: #C3CECC;
+  --slate-500: #64748B;
+  --slate-600: #475569;
+  --slate-700: #334155;
+  --emerald-soft: #ECFDF5;
+  --red-soft: #FEF2F2;
+  --amber-soft: #FFFBEB;
+  --live-ink: #047857;
+  --live-deep: #064E3B;
+  --live-contrast: #D1FAE5;
+  --live-bright: #6EE7B7;
+  --amber-ink: #92400E;
+  --amber-deep: #78350F;
+  --amber-contrast: #FEF3C7;
+  --amber-bright: #FBBF24;
+  --red-ink: #B91C1C;
+  --red-border: #FCA5A5;
+  --red-contrast: #FEE2E2;
+  --red-deep: #7F1D1D;
+  --red-bright: #F87171;
+  --shadow-card: 0 8px 24px rgb(16 45 50 / 5%);
+  --shadow-raised: 0 14px 36px rgb(16 45 50 / 9%);
+  --radius-card: 14px;
 }
 
 * { box-sizing: border-box; }
-html { min-width: 320px; scroll-behavior: smooth; }
-body { min-width: 320px; margin: 0; color: var(--text); background: var(--page); font-size: 15px; line-height: 1.5; }
+html { min-width: 320px; scroll-behavior: smooth; overflow-x: clip; }
+body { min-width: 320px; margin: 0; color: var(--text); background: var(--page); font-size: 15px; line-height: 1.5; overflow-x: clip; }
 button, input, select, textarea { font: inherit; }
 a { color: inherit; }
-a:focus-visible, button:focus-visible, [tabindex="0"]:focus-visible { outline: 3px solid #5eb485; outline-offset: 3px; }
-::selection { background: #cdebd8; color: #123c29; }
+a:focus-visible, button:focus-visible, [tabindex="0"]:focus-visible { outline: 3px solid var(--brand); outline-offset: 3px; }
+::selection { background: var(--brand); color: var(--surface); }

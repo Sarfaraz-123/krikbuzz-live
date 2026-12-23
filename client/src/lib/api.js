@@ -28,8 +28,15 @@ function isScore(value, { requireCycle = true } = {}) {
 }
 
 function isMatch(value) {
+  const validCycleSummaries = value?.recentCycleSummaries === undefined || (Array.isArray(value.recentCycleSummaries) &&
+    value.recentCycleSummaries.every((summary) => typeof summary?.status === 'string' && Number.isSafeInteger(summary.cycle) &&
+      typeof summary.result === 'string' && (summary.completedAt === null || (typeof summary.completedAt === 'string' && Number.isFinite(Date.parse(summary.completedAt)))) && Array.isArray(summary.innings) &&
+      summary.innings.every((innings) => isScore(innings))))
+  const validNextCycleAt = value?.nextCycleAt === undefined || value.nextCycleAt === null ||
+    (typeof value.nextCycleAt === 'string' && Number.isFinite(Date.parse(value.nextCycleAt)))
   return Boolean(value && typeof value.id === 'string' && typeof value.status === 'string' && Number.isSafeInteger(value.currentCycle) &&
-    Number.isSafeInteger(value.lastSeq) && isTeam(value.teamA) && isTeam(value.teamB) && (value.scoreboard === null || isScore(value.scoreboard)))
+    Number.isSafeInteger(value.lastSeq) && isTeam(value.teamA) && isTeam(value.teamB) && (value.scoreboard === null || isScore(value.scoreboard)) &&
+    validCycleSummaries && validNextCycleAt)
 }
 
 function isPlayer(value) {

@@ -1,8 +1,15 @@
-import { ArrowDownRight, CircleHelp, RotateCw } from 'lucide-react'
-import { Link } from 'react-router-dom'
+import { RotateCw } from 'lucide-react'
 import { MatchCard } from '../components/MatchCard.jsx'
 import { MessagePanel } from '../components/StatusIndicator.jsx'
 import { useMatches } from '../lib/useMatches.js'
+
+function MatchListSkeleton() {
+  return (
+    <div className="match-grid match-grid-skeleton" role="status" aria-label="Loading matches">
+      {Array.from({ length: 3 }, (_value, index) => <div className="match-card-skeleton" key={index}><span /><span /><span /><span /></div>)}
+    </div>
+  )
+}
 
 export function MatchesPage({ matches: suppliedMatches, state: suppliedState, error: suppliedError, retry: suppliedRetry } = {}) {
   const live = useMatches()
@@ -15,22 +22,21 @@ export function MatchesPage({ matches: suppliedMatches, state: suppliedState, er
     <main className="page-shell matches-page" id="main-content">
       <div className="page-intro">
         <div>
-          <p className="eyebrow">THE MATCH CENTRE <span>·</span> LIVE CRICKET</p>
-          <h1>Follow every ball.</h1>
-          <p className="page-lede">Scores, scorecards and the moments that shape the match.</p>
+          <p className="eyebrow">INDIA AI OPEN 2026 <span>·</span> ROUND 2</p>
+          <h1>Live cricket, in full.</h1>
+          <p className="page-lede">Follow the score, innings and every delivery as the match moves.</p>
         </div>
-        <div className="intro-side-note"><span className="intro-number">LIVE</span><span>SEQUENCE<br />SYNCHRONIZED</span></div>
       </div>
 
       <section className="matches-section" aria-labelledby="matches-heading">
         <div className="section-heading list-section-heading">
           <div>
-            <p className="eyebrow">ON THE FIELD</p>
+            <p className="eyebrow">MATCH CENTRE</p>
             <h2 id="matches-heading">Matches</h2>
           </div>
-          <span className="fixture-note">Persisted match data · refreshes every 30 seconds</span>
+          <span className="fixture-note">Scores refresh every 30 seconds</span>
         </div>
-        {state === 'loading' && <MessagePanel kind="loading" />}
+        {state === 'loading' && <MatchListSkeleton />}
         {state === 'error' && (
           <MessagePanel kind="error" title="Could not load matches">
             {error?.message ?? 'The match service is unavailable.'}
@@ -48,16 +54,6 @@ export function MatchesPage({ matches: suppliedMatches, state: suppliedState, er
         )}
       </section>
 
-      {state === 'ready' && matches.length > 0 && (
-        <section className="preview-note" aria-label="Live match data">
-          <div className="preview-note-icon"><CircleHelp size={19} aria-hidden="true" /></div>
-          <div>
-            <strong>Live match data</strong>
-            <p>Match cards come from the backend. Open a match for its persisted scorecard and sequence-recovered delivery stream.</p>
-          </div>
-          <Link to={`/matches/${encodeURIComponent(matches[0].id)}`} className="text-link">Open match <ArrowDownRight size={15} aria-hidden="true" /></Link>
-        </section>
-      )}
     </main>
   )
 }

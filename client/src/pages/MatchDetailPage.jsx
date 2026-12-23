@@ -1,22 +1,34 @@
+import { useState } from 'react'
 import { ArrowLeft, RotateCw, ShieldCheck } from 'lucide-react'
 import { Link, useParams } from 'react-router-dom'
-import { DeliveryFeed } from '../components/DeliveryFeed.jsx'
+import { CurrentOver, DeliveryFeed } from '../components/DeliveryFeed.jsx'
 import { Scorecard } from '../components/ScorecardTables.jsx'
 import { Scoreboard } from '../components/Scoreboard.jsx'
-import { MessagePanel, StatusIndicator } from '../components/StatusIndicator.jsx'
+import { MessagePanel } from '../components/StatusIndicator.jsx'
 import { useMatchSync } from '../lib/useMatchSync.js'
 
 function RetryButton({ onRetry }) {
   return <button className="inline-retry" type="button" onClick={onRetry}><RotateCw size={14} aria-hidden="true" /> Retry connection</button>
 }
 
+function MatchDetailSkeleton() {
+  return (
+    <div className="detail-skeleton" role="status" aria-label="Loading match centre">
+      <div className="skeleton-breadcrumb" aria-hidden="true" />
+      <div className="skeleton-scoreboard" aria-hidden="true"><span /><span /><span /><span /><div><i /><i /><i /></div></div>
+      <div className="skeleton-panels" aria-hidden="true"><span /><span /></div>
+    </div>
+  )
+}
+
 export function MatchDetailView({ match, scorecard, balls = [], status, error, historyError, historyLoading, onRetry, onRetryHistory }) {
+  const [activeView, setActiveView] = useState('live')
   if (!match || !scorecard) {
     const missing = error?.status === 404
     return (
       <main className="page-shell detail-page" id="main-content">
         <Link className="back-link" to="/matches"><ArrowLeft size={16} aria-hidden="true" /> All matches</Link>
-        {status === 'loading' ? <MessagePanel kind="loading" title="Loading match data" /> : (
+        {status === 'loading' ? <MatchDetailSkeleton /> : (
           <MessagePanel kind="error" title={missing ? 'Match not found' : 'Match data unavailable'}>
             {error?.message ?? 'The match service did not return both match snapshots.'}
             <RetryButton onRetry={onRetry} />
@@ -39,10 +51,9 @@ export function MatchDetailView({ match, scorecard, balls = [], status, error, h
         <div>
           <p className="eyebrow">INDIA AI OPEN <span>·</span> MATCH CENTRE</p>
           <h1>{match.teamA.name} <span className="title-vs">vs</span> {match.teamB.name}</h1>
-          <p className="page-lede">A ball-by-ball view of the persisted match.</p>
+          <p className="page-lede">Follow every over, score and turning point.</p>
         </div>
         <div className="detail-title-status">
-          <StatusIndicator status={match.status === 'completed' ? 'completed' : status} />
           {stale && <span className="fixture-code"><ShieldCheck size={15} aria-hidden="true" /> Scores may be stale</span>}
           {(status === 'disconnected' || status === 'error') && <RetryButton onRetry={onRetry} />}
         </div>
@@ -53,21 +64,25 @@ export function MatchDetailView({ match, scorecard, balls = [], status, error, h
       )}
       <Scoreboard match={match} scorecard={scorecard} connectionStatus={status} />
 
+      <div className="match-view-switch" role="group" aria-label="Match detail views">
+        <button type="button" aria-pressed={activeView === 'live'} aria-controls="match-panel-live" onClick={() => setActiveView('live')}>Live</button>
+        <button type="button" aria-pressed={activeView === 'scorecard'} aria-controls="match-panel-scorecard" onClick={() => setActiveView('scorecard')}>Scorecard</button>
+        <button type="button" aria-pressed={activeView === 'commentary'} aria-controls="match-panel-commentary" onClick={() => setActiveView('commentary')}>Commentary</button>
+      </div>
+
+      {/* CSS only hides inactive mobile panels so scorecard/feed state and the parent match session stay mounted. */}
       <div className="detail-columns">
-        <div className="detail-main-column">
+        <section className="view-panel live-panel" id="match-panel-live" data-active={activeView === 'live'} aria-label="Live match view">
+          <CurrentOver balls={balls} match={match} onViewCommentary={() => setActiveView('commentary')} />
+        </section>
+        <section className="view-panel scorecard-panel" id="match-panel-scorecard" data-active={activeView === 'scorecard'} aria-label="Scorecard view">
           <Scorecard scorecard={scorecard} />
-        </div>
-        <aside className="detail-side-column" aria-label="Match updates">
-          <DeliveryFeed balls={balls} />
+        </section>
+        <section className="view-panel commentary-panel" id="match-panel-commentary" data-active={activeView === 'commentary'} aria-label="Commentary view">
+          <DeliveryFeed balls={balls} match={match} />
           {historyError && <p className="history-warning" role="status">Recent delivery history could not be loaded. Live deliveries will continue to appear. <button type="button" onClick={onRetryHistory}>Retry history</button></p>}
           {historyLoading && balls.length === 0 && <p className="history-loading" role="status">Loading recent delivery history…</p>}
-          <section className="connection-note" aria-labelledby="connection-note-heading">
-            <div className="connection-note-top"><span className="connection-note-icon"><ShieldCheck size={16} aria-hidden="true" /></span><span>LIVE MATCH SYNC</span></div>
-            <h2 id="connection-note-heading">{status === 'connected' ? 'Live stream synchronized' : status === 'synchronizing' ? 'Recovering missed deliveries' : status === 'reconnecting' ? 'Reconnecting to the match' : status === 'disconnected' ? 'Live connection interrupted' : 'Connecting to the match'}</h2>
-            <p>REST snapshots and ordered delivery events are merged by match sequence. The feed keeps the newest 50 deliveries.</p>
-            <div className="connection-note-state"><span className={`connection-state-dot connection-dot-${status}`} /> {status} <span className="connection-line" /> sequence {match.lastSeq}</div>
-          </section>
-        </aside>
+        </section>
       </div>
     </main>
   )
@@ -76,5 +91,5 @@ export function MatchDetailView({ match, scorecard, balls = [], status, error, h
 export function MatchDetailPage(props = {}) {
   const { id } = useParams()
   const live = useMatchSync(id)
-  return <MatchDetailView {...live} {...props} />
+  return <MatchDetailView key={id} {...live} {...props} />
 }

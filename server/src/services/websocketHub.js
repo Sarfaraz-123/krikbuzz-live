@@ -9,6 +9,7 @@ import { logDiagnostic, monotonicNow, monotonicNs, safeErrorCategory } from '../
 const MATCH_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/
 const REPLAY_BATCH_SIZE = 100
 const REPLAY_CACHE_EVENTS = 1_000
+const SYNC_CHAT_EVENT_LIMIT = 1_000
 
 function rejectUpgrade(socket, status, message) {
   if (socket.destroyed) return
@@ -87,6 +88,7 @@ export function createWebSocketHub({
     state.phase = 'closed'
     state.buffer.clear()
     state.bufferedBytes = 0
+    state.chatEvents.length = 0
     stateByClient.delete(state.client)
     const clients = clientsByMatch.get(state.matchId)
     clients?.delete(state)
@@ -324,7 +326,20 @@ export function createWebSocketHub({
     }
     for (const state of [...clients]) {
       if (state.phase === 'live') sendFrameToClient(state, payload)
-      else if (state.phase === 'syncing' && !state.closed) state.controlEvents.set(event.type, payload)
+      else if (state.phase === 'syncing' && !state.closed) {
+        if (event.type === 'chat_message') {
+          const bytes = Buffer.byteLength(payload)
+          if (state.chatEvents.length + 1 > SYNC_CHAT_EVENT_LIMIT || state.chatBufferedBytes + bytes > maxReplayBufferBytes) {
+            sendErrorAndClose(state, 'chat_recovery_required', 'Chat history must be recovered over HTTP after synchronization.', 1013)
+            continue
+          }
+          state.chatEvents.push(payload)
+          state.chatBufferedBytes += bytes
+        } else {
+          // Lifecycle snapshots such as leaderboard updates are coalescible.
+          state.controlEvents.set(event.type, payload)
+        }
+      }
     }
   }
 
@@ -429,6 +444,11 @@ export function createWebSocketHub({
         const controlEvents = [...state.controlEvents.values()]
         state.controlEvents.clear()
         for (const payload of controlEvents) {
+          if (!sendFrameToClient(state, payload)) return false
+        }
+        const chatEvents = state.chatEvents.splice(0)
+        state.chatBufferedBytes = 0
+        for (const payload of chatEvents) {
           if (!sendFrameToClient(state, payload)) return false
         }
         return true
@@ -559,6 +579,8 @@ export function createWebSocketHub({
       buffer: new Map(),
       bufferedBytes: 0,
       controlEvents: new Map(),
+      chatEvents: [],
+      chatBufferedBytes: 0,
       closed: false,
       replayEvents: 0,
       replayBatchCount: 0,

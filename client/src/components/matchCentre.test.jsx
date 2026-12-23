@@ -8,6 +8,7 @@ import { BattingTable, BowlingTable, Scorecard } from './ScorecardTables.jsx'
 import { Scoreboard } from './Scoreboard.jsx'
 import { MessagePanel } from './StatusIndicator.jsx'
 import { PredictionPanel } from './PredictionPanel.jsx'
+import { ChatPanel } from './ChatPanel.jsx'
 import { ballHistoryFixture, matchDetailFixtures, matchListFixture, scorecardFixtures } from '../data/fixtures.js'
 import { MatchDetailView } from '../pages/MatchDetailPage.jsx'
 import { MatchesPage } from '../pages/MatchesPage.jsx'
@@ -40,6 +41,21 @@ describe('match-centre presentation', () => {
     const html = render(<PredictionPanel match={match} scorecard={demoScorecard} balls={[wide]} />)
     expect(html).toContain('1st innings · Over 2')
     expect(html).toContain('Over 1 has started')
+  })
+
+  it('renders the upcoming target and availability state for a fan prediction', () => {
+    const match = { ...demoMatch, status: 'live', currentCycle: 1, scoreboard: { ...demoMatch.scoreboard, number: 1, status: 'live', legalBalls: 0 } }
+    const html = render(<PredictionPanel match={match} scorecard={demoScorecard} />)
+    expect(html).toContain('Next: 1st innings · Over 1')
+    expect(html).toContain('Choose before the first delivery of this over.')
+  })
+
+  it('renders public match chat, connection state, and fan authentication entry', () => {
+    const html = render(<ChatPanel matchId="demo" status="connected" />)
+    expect(html).toContain('Fan chat')
+    expect(html).toContain('Live')
+    expect(html).toContain('Sign in to join the chat')
+    expect(html).toContain('Loading chat')
   })
 
   it('renders a persisted match card with live status and a match-specific link', () => {

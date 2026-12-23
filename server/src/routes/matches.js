@@ -7,6 +7,7 @@ import { parseSequence } from '../services/sequence.js'
 import { measureDatabaseOperation, runMeasuredTransaction } from '../diagnostics.js'
 import { z } from 'zod'
 import { formatPredictionHistory, predictionBucketName, readLeaderboardRows } from '../services/predictions.js'
+import { publishMatchEvent } from '../services/ballBus.js'
 
 const teamSelection = { id: true, name: true, code: true }
 const predictionSchema = z.object({
@@ -14,6 +15,29 @@ const predictionSchema = z.object({
   over: z.number().int().min(1).max(20),
   bucket: z.enum(['0-5', '6-10', '11+']),
 }).strict()
+const chatMessageSchema = z.object({ text: z.string().trim().min(1).max(500) }).strict()
+
+function parseChatPage(query) {
+  const parsed = z.object({
+    limit: z.coerce.number().int().min(1).max(100).default(50),
+    beforeId: z.coerce.number().int().positive().optional(),
+    afterId: z.coerce.number().int().min(0).optional(),
+  }).strict().safeParse(query)
+  if (!parsed.success || (parsed.data.beforeId !== undefined && parsed.data.afterId !== undefined)) {
+    throw new HttpError(400, 'Chat pagination requires a valid limit and at most one positive message cursor')
+  }
+  return parsed.data
+}
+
+function serializeChatMessage(row) {
+  return {
+    id: row.id,
+    matchId: row.matchId,
+    text: row.text,
+    createdAt: row.createdAt,
+    user: { id: row.user.id, name: row.user.name },
+  }
+}
 
 function readSnapshot(prismaProvider, callback, { operation, requestId, matchId = null }) {
   return runMeasuredTransaction(prismaProvider(), callback, {
@@ -167,7 +191,7 @@ function createBowlingRows(players, balls) {
   }))
 }
 
-export function createMatchRouter({ prismaProvider, simulatorStarter = startSimulator }) {
+export function createMatchRouter({ prismaProvider, simulatorStarter = startSimulator, matchEventPublisher = publishMatchEvent }) {
   const router = Router()
 
   router.get('/', asyncHandler(async (req, res) => {
@@ -337,6 +361,59 @@ export function createMatchRouter({ prismaProvider, simulatorStarter = startSimu
     })
     if (!snapshot) throw new HttpError(404, 'Match not found')
     return res.json({ matchId: snapshot.matchId, leaderboard: snapshot.leaderboard })
+  }))
+
+  router.get('/:id/chat', asyncHandler(async (req, res) => {
+    const { limit, beforeId, afterId } = parseChatPage(req.query)
+    const prisma = prismaProvider()
+    const match = await prisma.match.findUnique({ where: { id: req.params.id }, select: { id: true } })
+    if (!match) throw new HttpError(404, 'Match not found')
+    const cursor = beforeId ?? afterId
+    const rows = await prisma.message.findMany({
+      where: {
+        matchId: req.params.id,
+        moderationStatus: 'approved',
+        ...(cursor === undefined ? {} : { id: { [beforeId === undefined ? 'gt' : 'lt']: cursor } }),
+      },
+      include: { user: { select: { id: true, name: true } } },
+      orderBy: { id: afterId === undefined ? 'desc' : 'asc' },
+      take: limit + 1,
+    })
+    const hasMore = rows.length > limit
+    const selected = rows.slice(0, limit)
+    if (beforeId !== undefined || (beforeId === undefined && afterId === undefined)) selected.reverse()
+    const messages = selected.map(serializeChatMessage)
+    return res.json({
+      matchId: req.params.id,
+      messages,
+      hasMore,
+      nextBeforeId: hasMore && messages.length ? messages[0].id : null,
+      nextAfterId: afterId !== undefined && hasMore && messages.length ? messages.at(-1).id : null,
+    })
+  }))
+
+  router.post('/:id/chat', requireAuth(prismaProvider), requireRole('fan'), asyncHandler(async (req, res) => {
+    const parsed = chatMessageSchema.safeParse(req.body)
+    if (!parsed.success) throw new HttpError(400, 'Message must contain 1 to 500 characters')
+    let row
+    try {
+      row = await prismaProvider().message.create({
+        data: {
+          matchId: req.params.id,
+          userId: req.user.id,
+          text: parsed.data.text,
+          // Until Phase 3.7 moderation is added, accepted fan messages are public.
+          moderationStatus: 'approved',
+        },
+        include: { user: { select: { id: true, name: true } } },
+      })
+    } catch (error) {
+      if (error?.code === 'P2003') throw new HttpError(404, 'Match not found')
+      throw error
+    }
+    const message = serializeChatMessage(row)
+    matchEventPublisher({ type: 'chat_message', matchId: req.params.id, message })
+    return res.status(201).json({ message })
   }))
 
   router.post('/:id/predictions', requireAuth(prismaProvider), asyncHandler(async (req, res) => {

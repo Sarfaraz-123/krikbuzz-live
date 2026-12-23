@@ -91,6 +91,27 @@ describe('frontend API client', () => {
     expect(fetchImpl.mock.calls[1][1].body).toBe(JSON.stringify({ innings: 1, over: 4, bucket: '6-10' }))
   })
 
+  it('loads ordered bounded chat history and posts a fan message with bearer authentication', async () => {
+    const messages = [
+      { id: 8, matchId: 'demo', text: 'What a shot!', createdAt: new Date(1_700_000_000_008).toISOString(), user: { id: 7, name: 'Fan' } },
+      { id: 9, matchId: 'demo', text: 'Great over', createdAt: new Date(1_700_000_000_009).toISOString(), user: { id: 8, name: 'Another fan' } },
+    ]
+    const fetchImpl = vi.fn()
+      .mockResolvedValueOnce(response({ matchId: 'demo', messages, hasMore: true, nextBeforeId: 8, nextAfterId: null }))
+      .mockResolvedValueOnce(response({ matchId: 'demo', messages: [messages[1]], hasMore: true, nextBeforeId: null, nextAfterId: 9 }))
+      .mockResolvedValueOnce(response({ message: messages[1] }, { status: 201 }))
+    const client = createApiClient({ fetchImpl })
+    await expect(client.getChatMessages('demo', { limit: 2 })).resolves.toMatchObject({ messages, hasMore: true })
+    await expect(client.getChatMessages('demo', { afterId: 8, limit: 1 })).resolves.toMatchObject({ nextAfterId: 9 })
+    await expect(client.sendChatMessage('demo', 'Great over', 'jwt-test')).resolves.toEqual(messages[1])
+
+    expect(fetchImpl.mock.calls.map(([url]) => url)).toEqual([
+      '/api/matches/demo/chat?limit=2', '/api/matches/demo/chat?limit=1&afterId=8', '/api/matches/demo/chat',
+    ])
+    expect(fetchImpl.mock.calls[2][1].headers.Authorization).toBe('Bearer jwt-test')
+    expect(fetchImpl.mock.calls[2][1].body).toBe(JSON.stringify({ text: 'Great over' }))
+  })
+
   it('builds same-origin development and HTTPS production socket URLs without secrets', () => {
     expect(createWebSocketUrl({ matchId: 'demo', since: 8, location: { origin: 'http://localhost:5173' }, baseUrl: '' }))
       .toBe('ws://localhost:5173/ws?matchId=demo&since=8')

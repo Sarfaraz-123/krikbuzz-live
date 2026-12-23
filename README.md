@@ -6,7 +6,7 @@ Krikbuzz Live is a cricket match centre project for **India AI Open 2026, Round 
 
 The project objective is to give fans one place to follow a cricket match as it happens: a current score, ball-by-ball updates, predictions, fan chat, and answers grounded in stored match data. The intended demo match ID is `demo`.
 
-The current implementation covers match listing, live score synchronization, scorecards, recent delivery history, reconnect recovery, local backend load verification, and next-over predictions with persisted history, settlement, match-scoped rankings, and live rank notifications. The frontend now includes fan sign-in/sign-up, prediction submission, prediction history, and a live leaderboard. Chat, moderation, AI features, and deployment remain planned.
+The current implementation covers match listing, live score synchronization, scorecards, recent delivery history, reconnect recovery, next-over predictions with persisted settlement and match-scoped rankings, and match chat with reconnect recovery. The frontend includes fan sign-in/sign-up, prediction entry and history, a live leaderboard, and a responsive chat panel. Advanced chat rate limiting and moderation, AI features, and deployment remain planned.
 
 ## Contents
 
@@ -20,13 +20,13 @@ The hackathon brief asks for a mobile-first cricket experience that fans can kee
 
 | Status | What is present |
 | --- | --- |
-| Implemented | Backend health, auth, match reads and scorecards; same-server WebSocket broadcasting and ordered replay; persisted match results and automatic cycle transition; API-backed match listing and detail; sequence-aware score, scorecard, and delivery-feed synchronization; reconnect recovery; responsive Midnight Teal UI with compact traditional scorecard tables and innings/cycle summaries. |
-| Automated checks | Frontend: 71 tests across 5 files. Backend: 93 tests across 9 files. Client lint and production build pass. Frontend network tests use controlled transports; backend unit/API tests mock Prisma. The opt-in prediction verification uses temporary records in the configured database. |
-| Backend stability | The final 375-request local REST run passed. A 50-client, 20-delivery WebSocket run preserved every event, but its p95 generation-to-receipt latency exceeded one second. After a `P2028`/`ENETUNREACH` interruption, persisted-state recovery and replay continuity were verified after reloading the existing watched child. |
-| Phase 2.6 status | Remains open: sustained simulator operation and the one-second 50-client delivery target are not established. Public-network latency and browser checks across all requested viewports remain unverified. |
+| Implemented | Backend health, auth, match reads, scorecards, predictions, leaderboard, and match chat; same-server WebSocket broadcasting and ordered delivery replay; persisted match results and automatic cycle transition; API-backed match listing and detail; sequence-aware score, scorecard, delivery, and chat synchronization; reconnect recovery; responsive Midnight Teal UI with compact traditional scorecard tables and innings/cycle summaries. |
+| Automated checks | Frontend: 79 tests across 6 files. Backend: 103 tests across 10 files. Client lint and production build pass. Frontend requests use controlled transports; most backend unit/API tests mock Prisma. The opt-in prediction verification uses temporary configured-database records. |
+| Backend stability | The final 375-request local REST run passed. A 50-client, 20-delivery WebSocket run preserved every event, but its p95 generation-to-receipt latency exceeded one second. Recent cadence diagnostics show occasional >3-second gaps during successful but slow database transactions. |
+| Phase 2.6 status | Remains open: the latest delivery sample did not meet the 3-second maximum, and the one-second 50-client delivery target is not established. Public-network latency and browser checks across all requested viewports remain unverified. |
 | Fixtures | Contract-shaped examples remain under `client/src/data/fixtures.js` for tests. The normal app does not fall back to fixtures when the backend is unavailable. |
 | Manual checks reported by the project owner | Before this UI pass, live score/scorecard updates, innings transition, chase metrics, match result, automatic cycle restart, WebSocket reconnect, missed-delivery replay, outage recovery, and mobile responsiveness were reported working locally. |
-| Not yet verified | Automatic in-process recovery against a real database outage, long-running simulator uptime, repeated cycle transitions, production deployment, multi-instance delivery, and external-network one-second delivery remain unverified. A focused test injects `P2028` and `ENETUNREACH` and verifies in-process recovery. |
+| Not yet verified | Recovery from a prolonged underlying network outage, long-running simulator uptime, repeated cycle transitions, production deployment, multi-instance delivery, and external-network one-second delivery remain unverified. A focused test injects transient errors, and a later local `P2028` retry episode recovered in the existing process. |
 
 ## Implemented features
 
@@ -108,7 +108,7 @@ The simulator publishes to `ballBus` only after its Prisma transaction resolves.
 
 ### Frontend synchronization boundary
 
-The client has `/matches` and `/matches/:id`. `MatchCard`, `Scoreboard`, `Scorecard`, `DeliveryFeed`, status panels, and the prediction panel render API-backed data. Authenticated fans can sign up or sign in, select one of the three next-over buckets, submit once for an eligible over, review their persisted predictions, and see match-scoped rankings. `leaderboard_update` frames refresh the displayed rankings without advancing the ball sequence cursor; prediction history and rankings are refreshed after synchronization and relevant cycle/innings changes. Shared tokens in `src/index.css` define the Midnight Teal palette: navbar and scoreboard `#102D32`, accent `#0D9488`, active controls `#0F766E`, page `#F1F5F4`, cards `#FFFFFF`, and scoreboard inner surfaces `#1C4146`. Cricket delivery markers and live/completed/connection statuses retain distinct semantic colours. Match detail keeps the scoreboard above mobile Live, Scorecard, and Commentary tabs; tab selection changes panel visibility while the parent synchronization session and panel state remain mounted. Below 1024px the detail panels use one column; wider layouts use a 60/40 scorecard/commentary arrangement. The Live panel shows the active over, its runs, and three recent deliveries. Commentary initially shows 15 deliveries and reveals more retained history without technical sequence counters in the heading. `src/data/fixtures.js` mirrors backend response contracts for automated tests; its completed `demo-classic` example is not a seeded database match and is never used as a runtime fallback.
+The client has `/matches` and `/matches/:id`. `MatchCard`, `Scoreboard`, `Scorecard`, `DeliveryFeed`, `ChatPanel`, status panels, and the prediction panel render API-backed data. Authenticated fans can sign up or sign in, select one of the three next-over buckets, submit once for an eligible over, review their persisted predictions, and see match-scoped rankings. `leaderboard_update` frames refresh rankings without advancing the ball cursor. Chat uses the same fan session, loads public history in bounded pages, posts messages through REST, and merges live or reconnect-recovered frames by message ID. Shared tokens in `src/index.css` define the Midnight Teal palette: navbar and scoreboard `#102D32`, accent `#0D9488`, active controls `#0F766E`, page `#F1F5F4`, cards `#FFFFFF`, and scoreboard inner surfaces `#1C4146`. Cricket delivery markers and live/completed/connection statuses retain distinct semantic colours. Match detail keeps the scoreboard above mobile Live, Scorecard, and Commentary tabs; tab selection changes panel visibility while the parent synchronization session and panel state remain mounted. Below 1024px the detail panels use one column; wider layouts use a 60/40 scorecard/commentary arrangement. The Live panel shows the active over, its runs, and three recent deliveries. Commentary initially shows 15 deliveries and reveals more retained history without technical sequence counters in the heading. `src/data/fixtures.js` mirrors backend response contracts for automated tests; its completed `demo-classic` example is not a seeded database match and is never used as a runtime fallback.
 
 The batting table uses Batter, R, B, 4s, 6s, and SR columns, with supported `Out`/`Not out` text under the player name, authoritative total, and run rate. Total extras are derived from innings runs minus all batting runs. The current response does not include an extras breakdown, maidens, or reliable did-not-bat participation; the UI omits those unsupported details. Fall of wickets is also omitted because the client retains only a bounded 50-delivery history and cannot claim a complete list. Bowling columns are Bowler, O, R, W, and ECO.
 
@@ -151,6 +151,7 @@ Initial detail and scorecard requests may represent different commits. The clien
 │       │   ├── DeliveryFeed.jsx
 │       │   ├── DeliveryIndicator.jsx
 │       │   ├── MatchCard.jsx
+│       │   ├── ChatPanel.jsx
 │       │   ├── PredictionPanel.jsx
 │       │   ├── Scoreboard.jsx
 │       │   ├── ScorecardTables.jsx
@@ -161,6 +162,9 @@ Initial detail and scorecard requests may represent different commits. The clien
 │       ├── lib/
 │       │   ├── api.js
 │       │   ├── api.test.js
+│       │   ├── authSession.js
+│       │   ├── chat.js
+│       │   ├── chat.test.js
 │       │   ├── cricket.js
 │       │   ├── cricket.test.js
 │       │   ├── matchConnection.js
@@ -236,7 +240,8 @@ Copy the root `.env.example` to `server/.env` only if `server/.env` does not alr
 | `SUPABASE_CA_CERT_PATH` | Yes for verified Supabase TLS | Path relative to the server working directory for the root CA certificate downloaded from Supabase Database Settings → SSL Configuration. Keep the certificate in ignored `server/certs/`. |
 | `JWT_SECRET` | Yes | Secret used to sign and verify auth tokens. Choose a long random value and keep it out of Git. |
 | `PORT` | No | HTTP server port; defaults to `3000`. |
-| `MATCH_INTERVAL_MS` | No | Completed-match pause before the next `demo` cycle, in milliseconds. Defaults to `500`; accepted range is `500`–`3000`. The simulator schedules active deliveries at a one-second interval; end-to-end persisted gaps still depend on database work. |
+| `DELIVERY_INTERVAL_MS` | No | Elapsed-time-aware target between simulator tick starts, including database transaction work. Defaults to `2500` ms; accepted range is `500`–`3000` ms. Database/network failures can still exceed the target and are reported by diagnostics. |
+| `MATCH_INTERVAL_MS` | No | Minimum completed-match pause before the next `demo` cycle, in milliseconds. Defaults to `500`; accepted range is `500`–`3000`. The scheduler aligns the next delivery with the active cadence after cycle initialization. |
 | `DIAGNOSTICS_ENABLED` | No | Set to `true` for structured request, database, simulator, pool, and WebSocket timing logs. Disabled by default. |
 | `DIAGNOSTICS_LOG_FILE` | No | Diagnostic JSONL path, relative to the backend working directory; defaults to `logs/diagnostics.jsonl`. The generated `server/logs/` directory is Git-ignored. |
 | `ADMIN_EMAIL` | For seeding | Email for the seeded admin account. |
@@ -322,6 +327,8 @@ The backend defaults to port `3000`. These are the HTTP routes currently registe
 | `POST /api/matches/:id/predictions` | JSON body: `{ "innings": 1, "over": 2, "bucket": "0-5" }`; requires a bearer token. Accepts one prediction per authenticated user, innings and over before the target over starts. Returns the created unsettled prediction with `201`; returns `409` when the window is closed or a prediction already exists. | Authenticated |
 | `GET /api/matches/:id/predictions` | Returns the authenticated user’s persisted prediction history with pending/settled status, predicted bucket, actual runs and bucket when available, and points. | Authenticated |
 | `GET /api/matches/:id/leaderboard` | Returns match-scoped points and rankings for users with at least one prediction, across all innings and cycles. Equal points share standard competition ranks (for example, `1, 1, 3`). Pending picks count as zero until settled. | Public |
+| `GET /api/matches/:id/chat?limit=<n>&beforeId=<id>` | Returns up to 100 approved public messages in chronological order. `beforeId` pages older messages; `afterId` retrieves missed messages after reconnect. The default page size is 50. | Public |
+| `POST /api/matches/:id/chat` | JSON body `{ "text": "Nice shot!" }`; trims and accepts 1–500 characters. Persists the message before publishing it to match subscribers. | Fan bearer token |
 | `POST /api/matches/:id/simulate` | Starts the in-process simulator and returns `202` with `status` and `matchId`; returns `409` if that match’s simulator is already running. | Bearer token with admin role |
 
 The prediction request must name the active innings and its currently open next over (1–20). Once any delivery in that over is persisted, including a wide or no-ball, submissions for it are locked. The database unique constraint prevents duplicate user/innings/over entries, including concurrent submissions. At over completion, persisted batter runs plus extras determine the bucket: exact bucket earns 10 points, an adjacent bucket earns 3, and a non-adjacent bucket earns 0. Settlement is idempotent and committed in the same simulator transaction as the over-ending delivery and score update. If an innings ends before a previously predicted over is played, that unsettled prediction is closed for zero points and its actual result is returned as unavailable. Leaderboard points are aggregated from persisted prediction points; rankings are match-specific across cycles and tied scores share competition ranks. This rank style and cross-cycle scope are implementation choices because the brief only says “current rankings.”
@@ -344,7 +351,9 @@ Example leaderboard frame:
 }
 ```
 
-The server automatically starts the seeded `demo` simulator on startup, so a request to start `demo` again in that same process returns `409`. After the second innings completes, the API and scorecard expose the completed result for `MATCH_INTERVAL_MS` before the next cycle starts. The default pause is 500 ms and the interval is capped at three seconds. The hackathon brief requires at least one persisted delivery every three seconds and an always-live looping demo, without stating an inter-match exception. Chat and Ask the Match endpoints are not implemented.
+The server automatically starts the seeded `demo` simulator on startup, so a request to start `demo` again in that same process returns `409`. Active simulator tick starts are aligned to `DELIVERY_INTERVAL_MS` (2500 ms by default); transaction time is included in the schedule rather than followed by a fixed sleep. After the second innings completes, the API and scorecard expose the result for at least `MATCH_INTERVAL_MS` (500 ms by default) before the next cycle starts. The scheduler aligns the first new delivery with the active cadence after cycle initialization. Database/network failures can exceed the three-second delivery requirement; cadence must be verified against actual persisted timestamps.
+
+Chat uses `GET /api/matches/:id/chat` for the latest bounded history and `beforeId` for older pages. On reconnect, the browser requests messages after its last received chat-message ID and merges REST recovery with live frames by message ID. Chat message IDs are independent from the global delivery `seq` and never advance it. Messages are plain text in the client. Accepted fan messages are public until moderation is added in Phase 3.7.
 
 ### WebSocket delivery stream
 
@@ -426,6 +435,7 @@ From the repository root, run the backend tests:
 ```bash
 (cd server && npm test)
 (cd server && RUN_PREDICTIONS_DB_VERIFY=1 npm run verify:predictions-db)
+(cd server && npm run verify:delivery-cadence)
 ```
 
 The prediction database verification creates uniquely named temporary match and fan records, tests submission/locking/settlement/history/tie ranking/post-commit WebSocket notification, and removes those temporary rows in its cleanup path. It does not touch the seeded `demo` match.
@@ -440,7 +450,7 @@ From the repository root, run the client checks:
 
 Install backend dependencies before running the client tests; the client test script reuses `server/node_modules/vitest` rather than adding a second Vitest dependency.
 
-The current frontend suite passes **71 tests across 5 files**; the backend suite passes **93 tests across 9 files**. Frontend API and WebSocket tests use controlled mocks and most backend unit/API tests mock Prisma; the opt-in prediction verification additionally exercised the live configured database using temporary records. The new prediction UI has automated contract and rendering coverage, but has not yet had a browser-based end-to-end pass against the live backend. These suites do not replace broader live database or multi-client checks. Oxlint and the Vite production build pass.
+The current frontend suite passes **79 tests across 6 files**; the backend suite passes **103 tests across 10 files**. Frontend API and WebSocket tests use controlled transports and most backend unit/API tests mock Prisma; the opt-in prediction verification additionally exercised the live configured database using temporary records. Chat API and reconnect behavior are covered by automated tests; the real authenticated chat post flow has not yet been browser-tested against the live backend. The cadence command uses one existing running server and reports same-host monotonic client receipt gaps for newly persisted WebSocket deliveries. Do not start another backend to run it. These suites do not replace deployed-network or large multi-client checks. Oxlint and the Vite production build pass.
 
 ### Controlled backend stability verification
 
@@ -458,13 +468,19 @@ After the optimizations, the load script completed **375/375 HTTP 2xx requests**
 
 The hackathon brief sets no REST latency threshold. This is a local sample, not a guarantee. Before optimization, a 35-request mixed run had 9 HTTP 500s (average 1,801 ms, p95 3,425 ms, max 5,657 ms); later diagnostics observed P2028 during concurrent work.
 
-The simulator schedules delivery ticks every one second, uses cached team rosters within a cycle, and performs the match lock/read in one query. It avoids relation reads after delivery insertion. Match list, detail, scorecard, and ball-history reads now use a single PostgreSQL statement each, removing avoidable interactive read-transaction acquisition and commit round trips while retaining statement-level snapshot consistency. The WebSocket hub shares in-process match-head reads and keeps a bounded recent-event replay ring, with database fallback for older cursors. Delivery persistence and score updates remain transactional, and broadcasts remain post-commit. Simulator transaction failures use bounded retry delays of 1, 2, 4, 8, 16 and 30 seconds (30-second cap); successful transactions reset the backoff. The runner remains single-flight, and each attempt reads the persisted match state and sequence inside its transaction.
+The simulator uses an elapsed-time-aware 2,500 ms default delivery target, includes transaction work in its schedule, uses cached team rosters within a cycle, and performs the match lock/read in one query. It avoids relation reads after delivery insertion. Match list, detail, scorecard, and ball-history reads now use a single PostgreSQL statement each, removing avoidable interactive read-transaction acquisition and commit round trips while retaining statement-level snapshot consistency. The WebSocket hub shares in-process match-head reads and keeps a bounded recent-event replay ring, with database fallback for older cursors. Delivery persistence and score updates remain transactional, and broadcasts remain post-commit. Simulator transaction failures use bounded retry delays of 1, 2, 4, 8, 16 and 30 seconds (30-second cap); successful transactions reset the backoff. The runner remains single-flight, and each attempt reads the persisted match state and sequence inside its transaction.
 
 In the final 50-client local WebSocket check, all clients synchronized and received **20 newly generated deliveries each**: 1,000 receipts, with **zero missing, duplicate, or out-of-order events** and 50 cleanup records. Generation-to-receipt was average **882.44 ms**, p95 **1,233.77 ms**, max **1,275.73 ms**. At least 51 receipts exceeded one second (the exact count was not captured). Commit-to-receipt was average **2.95 ms**, p95 **5.63 ms**, max **9.59 ms**. The run missed the one-second target at p95 and maximum. Same-host monotonic timestamps were used; one pre-existing UI connection was also subscribed. This captured run predates the measurement script’s p99 and over-one-second count output, so generation/commit p99 and the exact over-one-second count were not recorded. Public-network timing remains unverified.
 
 A separate five-client replay check replayed 25 earlier balls, then delivered three new live balls per client in order with no missing/duplicates; its live generation-to-receipt maximum was **1,025.24 ms**. A fresh final verification window contained 193 persisted-delivery gaps: average **1,373.52 ms**, p95 **1,732.27 ms**, maximum **5,601.35 ms**, with **1/193** over three seconds. It included one first-to-second innings transition at **1,198.07 ms**, but no completed-match/cycle transition. At the 5,601 ms gap, diagnostics recorded a `P2028` transaction timeout after 2,006 ms, followed by `ENETUNREACH`; the next successful transaction spent 1,475 ms acquiring/executing before commit. The pool showed no waiting requests. No HTTP 5xx occurred in the 375-request REST load run. The backend continued serving REST, but its persisted sequence stopped at **10,690**. After reloading the existing watched child, the sequence advanced from 10,690; REST returned contiguous history **10,691–10,727**, and a WebSocket replay later delivered **10,691–10,765** followed by live **10,766**. This verifies persisted-state recovery and replay continuity after reload. The focused retry test separately covers automatic in-process recovery from injected transient failures. The exact underlying network cause is not established.
 
 Earlier post-optimization runs showed one cycle-transition gap of **2,706.59 ms** with a 500 ms pause and 979 ms initialization. That earlier pass is not part of the fresh final verification window. Persisted-state progress was later restored after reloading the existing watched child; long-run cadence remains unverified.
+
+The Phase 3.6 cadence check used one already-running local backend and a single WebSocket observer, receiving 24 newly committed deliveries (sequences **14,197–14,220**) in cycle 60. Server-side monotonic commit-gap diagnostics for the 23 intervals measured average **2,512.02 ms**, p95 **3,161.13 ms**, maximum **3,600.58 ms**, with **2/23** over three seconds. It crossed one innings boundary at **2,681.13 ms** and did not include a cycle boundary. No Prisma errors or HTTP 5xx were logged in that sample window. A wider immediately subsequent diagnostic window (sequences **14,198–14,263**, 66 intervals) measured average **2,583.51 ms**, p95 **3,349.44 ms**, maximum **6,014.80 ms**, with **9/66** over three seconds. The largest gaps coincided with successful simulator transactions lasting **4,247.50 ms** and **6,013.49 ms**; no transaction error was recorded for those deliveries. This establishes a real cadence miss under observed database latency variation. Lowering the timer target alone would increase database load and still cannot bound a transaction that takes several seconds, so the default remains 2,500 ms pending a separately measured database/query improvement. The sample covered one innings transition and no completed-match/cycle transition.
+
+During a later browser tab check, the existing backend logged transient `P2028` failures and bounded retries after sequence **14,441**. It recovered and the persisted head subsequently advanced to **14,448**; the gap across that retry episode was about **149 seconds**. This recovery gap is separate from normal-operation cadence statistics and shows that simulator continuity through a transient database failure is still not a three-second guarantee.
+
+A later local read check found `/api/health` still returned 200, while match-detail and chat-history requests exceeded a five-second client timeout during the same period of database instability. The real authenticated chat post/persistence path was therefore not end-to-end verified against Supabase in this pass; automated API and WebSocket tests passed.
 
 Repeat the controlled checks from the repository root (the backend must already be running once; diagnostics must be enabled for WebSocket stage timing):
 
@@ -498,6 +514,22 @@ In Terminal 2, connect with the installed Node.js `ws` package:
 
 The first frame reports `replay: "in_progress"`, followed by ordered historical ball events and a `sync_complete` frame; later frames are live events. Open the same command in a second terminal to check fan-out.
 
+The same match subscription also receives `chat_message` frames. These events are persisted before broadcast and do not use the ball sequence cursor. Chat messages committed while a socket is synchronizing are buffered in order; if that bounded buffer fills, the server closes the client so the frontend can recover missed messages through `afterId` pagination.
+
+```json
+{
+  "type": "chat_message",
+  "matchId": "demo",
+  "message": {
+    "id": 91,
+    "matchId": "demo",
+    "text": "What a delivery!",
+    "createdAt": "2026-12-24T06:00:00.000Z",
+    "user": { "id": 7, "name": "Fan" }
+  }
+}
+```
+
 For a manual socket reconnect check, note the last `seq` processed, close the first client, then reconnect with `since=<that seq>`. Confirm the server sends only later events in order, reaches `sync_complete`, then continues with live events. Full browser end-to-end checking remains pending.
 
 In a browser console, the equivalent is:
@@ -529,6 +561,7 @@ socket.onmessage = ({ data }) => {
 - Keep `sslmode=verify-full` and URL-encode reserved password characters in PostgreSQL URLs.
 - Passwords use Argon2id; JWTs are verified on the server, and the server assigns new users the `fan` role. Admin privileges come from the seed configuration.
 - Request bodies are validated with Zod. Error logging omits full error messages to reduce the chance of printing credentials.
+- Chat is currently fan-authenticated for sending, public for reading, limited to 500 characters, and rendered as plain text. Advanced rate limiting and moderation are not implemented yet and remain Phase 3.7 work.
 - Express CORS currently uses its default permissive configuration. Restrict allowed origins before exposing a production deployment.
 - Do not put `GEMINI_API_KEY` or other secrets in the browser bundle. Gemini is not integrated yet.
 
@@ -544,7 +577,8 @@ socket.onmessage = ({ data }) => {
 - The scorecard response contains dismissal counts but no dismissal type or reliable participation/did-not-bat flag. The UI shows `Out` for recorded dismissals and only shows `Not out` for a batter with faced balls and no recorded dismissal.
 - Total extras are derivable from the full scorecard aggregates, but the API has no extras breakdown or maidens. The UI does not derive fall of wickets from its bounded delivery feed.
 - `GET /api/matches` provides a current-cycle scoreboard, not both innings' full final scores. Completed match cards show the persisted result and link to the detail scorecard for both innings rather than deriving a missing score.
-- Prediction submission, history, settlement, leaderboard aggregation, and post-commit socket notification use the existing schema. `npm run verify:predictions-db` runs a controlled verification against the configured database using a temporary uniquely named match and users, then removes those rows. It verified concurrent duplicate prevention, over locking, settlement, history, tied ranking, and WebSocket publication. The prediction frontend is integrated and automatically uses the signed-in fan token for protected requests; browser end-to-end verification against the live backend remains outstanding. The schema also includes message models, but chat APIs and business logic are not implemented.
+- Prediction submission, history, settlement, leaderboard aggregation, and post-commit socket notification use the existing schema. `npm run verify:predictions-db` runs a controlled verification against the configured database using a temporary uniquely named match and users, then removes those rows. It verified concurrent duplicate prevention, over locking, settlement, history, tied ranking, and WebSocket publication. The prediction frontend is integrated and automatically uses the signed-in fan token for protected requests; browser end-to-end verification against the live backend remains outstanding.
+- Chat uses the existing `Message` model without a schema migration. There is no rate limiting or moderation yet; accepted messages are public, so keep this demo on a trusted network until Phase 3.7 adds those controls.
 - The owner-reported manual checks cover live scores, scorecards, reconnect replay, innings transition, completed match result, cycle restart, outage recovery, and responsive layout. The current UI redesign still needs browser verification at the listed viewport widths; no browser pass is claimed here.
 - The prior concurrent REST failures were followed by instrumented P2028 transaction-acquisition failures. Single-statement read paths and shorter simulator transactions were implemented; the latest 375-request local run had no failures. This does not establish long-run or deployed stability.
 - One earlier post-adjustment match transition measured below three seconds. The fresh final window recorded a 5,601 ms active-play gap with `P2028` followed by `ENETUNREACH`; persisted-state progress resumed after reloading the existing watched child. Sustained cadence is not established, and the 50-client p95 exceeded one second.
@@ -556,7 +590,7 @@ socket.onmessage = ({ data }) => {
 ## Upcoming development roadmap
 
 1. Browser-check the current layouts and lifecycle timeline at 320, 360, 390, 430, 768, 1024, 1280, and 1440px; repeat simulator transition cadence checks over a longer run.
-2. Add match chat, rate limiting, and moderation.
+2. Add chat rate limiting and moderation in Phase 3.7.
 3. Integrate grounded AI commentary and Ask the Match using stored match data; keep AI work off the scoring path.
 4. Add durable database integration tests and repeat multi-client realtime/load checks in the deployment environment.
 

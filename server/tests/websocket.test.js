@@ -595,6 +595,57 @@ describe('WebSocket replay and live delivery hub', () => {
     socket.close()
   })
 
+  it('keeps every chat event in order across replay and isolates it by match', async () => {
+    const pageStarted = deferred()
+    const page = deferred()
+    const { url, hub } = await startHarness({
+      matchStates: { demo: 1, other: 0 },
+      findBalls: async () => { pageStarted.resolve(); return page.promise },
+    })
+    const socket = await connect(`${url}/ws?matchId=demo&since=0`)
+    const { socket: otherSocket } = await connectAndSync(`${url}/ws?matchId=other&since=0`)
+    expect((await nextMessage(socket)).type).toBe('subscribed')
+    await pageStarted.promise
+    const first = { type: 'chat_message', matchId: 'demo', message: { id: 31, matchId: 'demo', text: 'First' } }
+    const second = { type: 'chat_message', matchId: 'demo', message: { id: 32, matchId: 'demo', text: 'Second' } }
+    publishMatchEvent(first)
+    publishMatchEvent(second)
+    const otherIsolated = noMessageWithin(otherSocket)
+    page.resolve([persistedBall('demo', 1)])
+
+    await expect(nextMessage(socket)).resolves.toMatchObject({ type: 'ball', seq: 1 })
+    await expect(nextMessage(socket)).resolves.toMatchObject({ type: 'sync_complete', lastSeq: 1 })
+    await expect(nextMessage(socket)).resolves.toEqual(first)
+    await expect(nextMessage(socket)).resolves.toEqual(second)
+    await otherIsolated
+    socket.close()
+    otherSocket.close()
+    await waitForClientCount(hub, 'demo', 0)
+  })
+
+  it('fans out a committed chat frame to all subscribers of only that match', async () => {
+    const { url, hub } = await startHarness({ matchStates: { demo: 0, other: 0 } })
+    const { socket: first } = await connectAndSync(`${url}/ws?matchId=demo&since=0`)
+    const { socket: second } = await connectAndSync(`${url}/ws?matchId=demo&since=0`)
+    const { socket: unrelated } = await connectAndSync(`${url}/ws?matchId=other&since=0`)
+    const frame = {
+      type: 'chat_message', matchId: 'demo',
+      message: { id: 88, matchId: 'demo', text: 'Match point!', user: { id: 8, name: 'Fan' }, createdAt: new Date().toISOString() },
+    }
+    const firstReceived = nextMessage(first)
+    const secondReceived = nextMessage(second)
+    const unrelatedStayedQuiet = noMessageWithin(unrelated)
+    publishMatchEvent(frame)
+
+    await expect(firstReceived).resolves.toEqual(frame)
+    await expect(secondReceived).resolves.toEqual(frame)
+    await unrelatedStayedQuiet
+    first.close()
+    second.close()
+    unrelated.close()
+    await waitForClientCount(hub, 'demo', 0)
+  })
+
   it('delivers 25 live events under one second on the controlled loopback transport', async () => {
     const { url } = await startHarness()
     const { socket } = await connectAndSync(`${url}/ws?matchId=demo&since=0`)

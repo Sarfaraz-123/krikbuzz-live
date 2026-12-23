@@ -7,7 +7,9 @@ import { createRequestId, logDiagnostic, measureDatabaseOperation, monotonicNow,
 import { applyDelivery } from './scoring.js'
 import { createInningsState } from './state.js'
 
-const DELIVERY_INTERVAL_MS = 1_000
+const DEFAULT_DELIVERY_INTERVAL_MS = 2_500
+const MIN_DELIVERY_INTERVAL_MS = 500
+const MAX_DELIVERY_INTERVAL_MS = 3_000
 const DEFAULT_MATCH_INTERVAL_MS = 500
 const MIN_MATCH_INTERVAL_MS = 500
 const MAX_MATCH_INTERVAL_MS = 3_000
@@ -33,6 +35,15 @@ export function readMatchInterval(value = process.env.MATCH_INTERVAL_MS) {
   const interval = Number(value)
   if (!Number.isSafeInteger(interval) || interval < MIN_MATCH_INTERVAL_MS || interval > MAX_MATCH_INTERVAL_MS) {
     throw new RangeError(`MATCH_INTERVAL_MS must be an integer between ${MIN_MATCH_INTERVAL_MS} and ${MAX_MATCH_INTERVAL_MS}`)
+  }
+  return interval
+}
+
+export function readDeliveryInterval(value = process.env.DELIVERY_INTERVAL_MS) {
+  if (value === undefined || value === '') return DEFAULT_DELIVERY_INTERVAL_MS
+  const interval = Number(value)
+  if (!Number.isSafeInteger(interval) || interval < MIN_DELIVERY_INTERVAL_MS || interval > MAX_DELIVERY_INTERVAL_MS) {
+    throw new RangeError(`DELIVERY_INTERVAL_MS must be an integer between ${MIN_DELIVERY_INTERVAL_MS} and ${MAX_DELIVERY_INTERVAL_MS}`)
   }
   return interval
 }
@@ -298,8 +309,9 @@ export async function startSimulator(matchId = 'demo', options = {}) {
   if (!Number.isSafeInteger(matchIntervalMs) || matchIntervalMs < MIN_MATCH_INTERVAL_MS || matchIntervalMs > MAX_MATCH_INTERVAL_MS) {
     throw new RangeError(`matchIntervalMs must be an integer between ${MIN_MATCH_INTERVAL_MS} and ${MAX_MATCH_INTERVAL_MS}`)
   }
-  const deliveryIntervalMs = options.deliveryIntervalMs ?? DELIVERY_INTERVAL_MS
+  const deliveryIntervalMs = options.deliveryIntervalMs ?? readDeliveryInterval()
   if (!Number.isSafeInteger(deliveryIntervalMs) || deliveryIntervalMs < 1) throw new RangeError('deliveryIntervalMs must be a positive integer')
+  const clock = options.clock ?? monotonicNow
   const deliveryPicker = options.deliveryPicker ?? pickDelivery
 
   const runner = {
@@ -309,6 +321,7 @@ export async function startSimulator(matchId = 'demo', options = {}) {
     inFlight: null,
     waitingForNextCycle: false,
     lastCommittedAt: undefined,
+    lastSuccessfulTickStartedAt: undefined,
     lastCommittedMeta: undefined,
     failureSinceLastCommit: false,
     retryAttempt: 0,
@@ -318,7 +331,7 @@ export async function startSimulator(matchId = 'demo', options = {}) {
   let initialLoad
   try {
     const prisma = getPrismaClient()
-    const queryStartedAt = monotonicNow()
+    const queryStartedAt = clock()
     initialLoad = prisma.match.findUnique({
       where: { id: matchId },
       include: {
@@ -336,7 +349,7 @@ export async function startSimulator(matchId = 'demo', options = {}) {
     initialMatch = await initialLoad
     logDiagnostic({
       event: 'db.query', operation: 'simulator.startup', matchId,
-      durationMs: Number((monotonicNow() - queryStartedAt).toFixed(2)), success: true,
+      durationMs: Number((clock() - queryStartedAt).toFixed(2)), success: true,
     })
     if (!initialMatch?.simulatorState) throw new Error(`Match ${matchId} has no simulator state; run the seed first`)
   runner.playerNames = new Map([
@@ -361,10 +374,23 @@ export async function startSimulator(matchId = 'demo', options = {}) {
   let tick
   let beginNextCycle
 
+  const scheduleDeliveryTick = (minimumDelayMs = 0) => {
+    const dueAt = runner.lastSuccessfulTickStartedAt == null
+      ? clock()
+      : runner.lastSuccessfulTickStartedAt + deliveryIntervalMs
+    const pacingDelayMs = Math.max(0, dueAt - clock())
+    const delay = Math.max(minimumDelayMs, pacingDelayMs)
+    if (delay === 0) {
+      void tick()
+      return
+    }
+    runner.timer = setTimeout(() => tick(), delay)
+  }
+
   beginNextCycle = async () => {
     if (runner.stopped || runner.busy) return
     runner.busy = true
-    const operationStartedAt = monotonicNow()
+    const operationStartedAt = clock()
     const completedAt = runner.lastCompletionAt
     let retryDelayMs = null
     try {
@@ -375,7 +401,7 @@ export async function startSimulator(matchId = 'demo', options = {}) {
         logDiagnostic({
           event: 'simulator.cycle_initialized', matchId,
           cycle: transitionedCycle,
-          cycleInitializationMs: Number((monotonicNow() - operationStartedAt).toFixed(2)),
+          cycleInitializationMs: Number((clock() - operationStartedAt).toFixed(2)),
           timeSinceCompletionMs: completedAt == null ? null : Number((operationStartedAt - completedAt).toFixed(2)),
           configuredIntervalMs: matchIntervalMs,
         })
@@ -391,14 +417,14 @@ export async function startSimulator(matchId = 'demo', options = {}) {
       runner.inFlight = null
       if (!runner.stopped) {
         if (runner.waitingForNextCycle) runner.timer = setTimeout(beginNextCycle, retryDelayMs ?? matchIntervalMs)
-        else void tick()
+        else scheduleDeliveryTick(retryDelayMs ?? 0)
       }
     }
   }
 
   tick = async () => {
     if (runner.stopped || runner.busy) return
-    const startedAt = monotonicNow()
+    const startedAt = clock()
     runner.busy = true
     let result
     let succeeded = false
@@ -409,7 +435,8 @@ export async function startSimulator(matchId = 'demo', options = {}) {
       succeeded = true
       runner.retryAttempt = 0
       if (result.event) {
-        const committedAt = monotonicNow()
+        runner.lastSuccessfulTickStartedAt = startedAt
+        const committedAt = clock()
         const gapMs = runner.lastCommittedAt === undefined ? null : committedAt - runner.lastCommittedAt
         const previous = runner.lastCommittedMeta
         const gapPhase = previous && previous.cycle !== result.cycle
@@ -446,25 +473,25 @@ export async function startSimulator(matchId = 'demo', options = {}) {
           commitAcknowledgedAtNs,
           transactionDurationMs: Number((committedAt - startedAt).toFixed(2)),
         })
-        const publishStartedAt = monotonicNow()
+        const publishStartedAt = clock()
         const publishedAtNs = monotonicNs()
         publishBall(result.event)
         if (result.leaderboardEvent) publishMatchEvent({ ...result.leaderboardEvent, lastSeq: result.seq })
         logDiagnostic({
           event: 'simulator.event_published', matchId, seq: result.seq,
           cycle: result.cycle, innings: result.innings, publishedAtNs,
-          durationMs: Number((monotonicNow() - publishStartedAt).toFixed(2)),
+          durationMs: Number((clock() - publishStartedAt).toFixed(2)),
         })
       }
       runner.waitingForNextCycle = result.matchCompleted
-      if (result.matchCompleted) runner.lastCompletionAt = monotonicNow()
+      if (result.matchCompleted) runner.lastCompletionAt = clock()
     } catch (error) {
       runner.failureSinceLastCommit = true
       failureCode = typeof error?.code === 'string' ? error.code : null
       retryDelayMs = scheduleRetry(runner, matchId, 'simulator.delivery', error)
       logSafeError(`Simulator ${matchId} tick failed`, error)
     } finally {
-      const elapsed = monotonicNow() - startedAt
+      const elapsed = clock() - startedAt
       logDiagnostic({
         event: 'simulator.tick', matchId,
         ...(result?.seq ? { seq: result.seq } : {}),
@@ -485,10 +512,9 @@ export async function startSimulator(matchId = 'demo', options = {}) {
       runner.busy = false
       runner.inFlight = null
       if (!runner.stopped) {
-        const callback = runner.waitingForNextCycle ? beginNextCycle : tick
-        const delay = retryDelayMs ?? (runner.waitingForNextCycle ? matchIntervalMs : Math.max(0, deliveryIntervalMs - elapsed))
-        if (runner.waitingForNextCycle) runner.lastCompletionAt = monotonicNow()
-        runner.timer = setTimeout(callback, delay)
+        if (runner.waitingForNextCycle) runner.lastCompletionAt = clock()
+        if (runner.waitingForNextCycle) runner.timer = setTimeout(beginNextCycle, retryDelayMs ?? matchIntervalMs)
+        else scheduleDeliveryTick(retryDelayMs ?? 0)
       }
     }
   }

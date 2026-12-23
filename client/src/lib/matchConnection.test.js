@@ -213,6 +213,25 @@ describe('sequence-aware browser match connection', () => {
     value.stop()
   })
 
+  it('forwards match chat events independently of the global ball sequence', async () => {
+    const receivedFrames = []
+    const { value, socket } = connection({ since: 14, onMessage: (frame) => receivedFrames.push(frame) })
+    socket.message(subscribed('demo', 14, 14))
+    socket.message({ type: 'sync_complete', matchId: 'demo', lastSeq: 14 })
+    await flushMessages()
+    const chat = {
+      type: 'chat_message', matchId: 'demo',
+      message: { id: 51, matchId: 'demo', text: 'Nice shot!', createdAt: new Date().toISOString(), user: { id: 7, name: 'Fan' } },
+    }
+    socket.message(chat)
+    await flushMessages()
+
+    expect(receivedFrames.at(-1)).toEqual(chat)
+    expect(value.snapshot()).toMatchObject({ cursor: 14, state: 'connected' })
+    expect(FakeSocket.instances).toHaveLength(1)
+    value.stop()
+  })
+
   it('stops retrying permanent server errors and allows an explicit cursor reset', async () => {
     const { value, socket, timers } = connection({ since: 9 })
     socket.message({ type: 'error', code: 'invalid_cursor', message: 'Invalid cursor' })

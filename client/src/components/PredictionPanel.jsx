@@ -1,22 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Check, LockKeyhole, Trophy } from 'lucide-react'
 import { api } from '../lib/api.js'
+import { clearAuthSession, saveAuthSession, useAuthSession } from '../lib/authSession.js'
 
-const SESSION_KEY = 'krikbuzz.auth-session'
 const BUCKETS = ['0-5', '6-10', '11+']
-
-function readSession() {
-  try {
-    const storage = globalThis.localStorage
-    const saved = storage?.getItem(SESSION_KEY)
-    if (!saved) return null
-    const value = JSON.parse(saved)
-    if (typeof value?.token !== 'string' || !Number.isSafeInteger(value.user?.id) || typeof value.user.name !== 'string') return null
-    return { token: value.token, user: value.user }
-  } catch {
-    return null
-  }
-}
 
 function displayInnings(number) {
   return number === 1 ? '1st innings' : number === 2 ? '2nd innings' : `Innings ${number}`
@@ -29,7 +16,7 @@ export function PredictionPanel({
   leaderboardUpdate = null,
   apiClient = api,
 }) {
-  const [session, setSession] = useState(() => readSession())
+  const [session, setSession] = useAuthSession()
   const [authMode, setAuthMode] = useState('login')
   const [authBusy, setAuthBusy] = useState(false)
   const [authError, setAuthError] = useState('')
@@ -69,12 +56,12 @@ export function PredictionPanel({
     : selected?.key === targetKey ? selected.bucket : null)
 
   const clearSession = useCallback(() => {
-    try { globalThis.localStorage?.removeItem(SESSION_KEY) } catch { /* Storage can be unavailable in private browsing. */ }
+    clearAuthSession()
     setSession(null)
     setHistory(null)
     setSubmittedSelection(null)
     setAuthError('Your session expired. Sign in again to make a prediction.')
-  }, [])
+  }, [setSession])
 
   const refreshHistory = useCallback(async (token = session?.token) => {
     if (!token) return
@@ -120,7 +107,7 @@ export function PredictionPanel({
 
     return () => { active = false }
     // Refresh after synchronization/reconnect and innings/cycle changes, never on each ball.
-  }, [apiClient, clearSession, matchId, match?.currentCycle, inningsNumber, session?.token, syncVersion, refreshVersion])
+  }, [apiClient, clearSession, matchId, match?.status, match?.currentCycle, current?.status, inningsNumber, session?.token, syncVersion, refreshVersion])
 
   useEffect(() => {
     if (!leaderboardUpdate || leaderboardUpdate.matchId !== matchId || !Array.isArray(leaderboardUpdate.leaderboard)) return
@@ -146,7 +133,7 @@ export function PredictionPanel({
         return
       }
       const nextSession = { token: result.token, user: result.user }
-      try { globalThis.localStorage?.setItem(SESSION_KEY, JSON.stringify(nextSession)) } catch { /* Keep the signed-in session in memory if storage is unavailable. */ }
+      saveAuthSession(nextSession)
       setSession(nextSession)
       setAuthError('')
       setSubmitMessage(null)
@@ -164,14 +151,14 @@ export function PredictionPanel({
     try {
       await apiClient.submitPrediction(match.id, { innings: inningsNumber, over: targetOver, bucket: selectedBucket }, session.token)
       setSubmittedSelection({ key: targetKey, bucket: selectedBucket })
-      setSubmitMessage({ kind: 'success', text: `Prediction saved for ${displayInnings(inningsNumber)}, over ${targetOver}. It cannot be changed.` })
+      setSubmitMessage({ key: targetKey, kind: 'success', text: `Prediction saved for ${displayInnings(inningsNumber)}, over ${targetOver}. It cannot be changed.` })
       setRefreshVersion((value) => value + 1)
     } catch (error) {
       if (error?.status === 401) {
         clearSession()
       } else if (error?.status === 409) {
         setExpiredTargetKey(targetKey)
-        setSubmitMessage({ kind: 'error', text: 'That prediction window has closed. The live match has moved on.' })
+        setSubmitMessage({ key: targetKey, kind: 'error', text: 'This prediction target is locked or has expired. Updating your prediction history.' })
         void refreshHistory()
       } else {
         setSubmitMessage({ kind: 'error', text: error.message || 'Prediction could not be submitted. Please retry.' })
@@ -192,8 +179,11 @@ export function PredictionPanel({
         <section className="prediction-card" aria-labelledby="prediction-entry-heading">
           <div className="prediction-card-heading">
             <h3 id="prediction-entry-heading">Predict the runs</h3>
-            {predictionOpen && <span className="prediction-target">{displayInnings(inningsNumber)} · Over {targetOver}</span>}
+            {targetOver >= 1 && <span className="prediction-target">Next: {displayInnings(inningsNumber)} · Over {targetOver}</span>}
           </div>
+          {targetOver >= 1 && <p className={`prediction-availability ${predictionOpen && !predictionForTarget ? 'is-open' : 'is-locked'}`} role="status">
+            {predictionForTarget ? 'Your pick is saved and locked.' : predictionOpen ? 'Choose before the first delivery of this over.' : expiredTargetKey === targetKey ? 'This over’s prediction window is closed.' : 'Predictions are closed for this innings.'}
+          </p>}
           {currentOverStarted && predictionOpen && <p className="prediction-lock-note"><LockKeyhole size={14} aria-hidden="true" /> Over {currentOver} has started. Your pick is for over {targetOver}.</p>}
           {!predictionOpen && <p className="prediction-lock-note"><LockKeyhole size={14} aria-hidden="true" /> {expiredTargetKey === targetKey ? 'This prediction window has closed.' : 'Predictions are closed for this innings.'}</p>}
           <div className="prediction-buckets" role="group" aria-label="Predicted runs bucket">
@@ -207,7 +197,7 @@ export function PredictionPanel({
           </div>
           {predictionForTarget && <p className="prediction-submit-status success" role="status"><Check size={15} aria-hidden="true" /> Your pick: {predictionForTarget.bucket}. {predictionForTarget.status === 'settled' ? `Settled for ${predictionForTarget.points} points.` : 'Submitted and locked.'}</p>}
           {!predictionForTarget && submittedSelection?.key === targetKey && <p className="prediction-submit-status success" role="status"><Check size={15} aria-hidden="true" /> Your pick: {submittedSelection.bucket}. Submitted and locked.</p>}
-          {submitMessage && <p className={`prediction-submit-status ${submitMessage.kind}`} role="status">{submitMessage.text}</p>}
+          {submitMessage?.key === targetKey && current?.status === 'live' && predictionForTarget?.status !== 'settled' && <p className={`prediction-submit-status ${submitMessage.kind}`} role="status">{submitMessage.text}</p>}
           {session && !predictionForTarget && <button className="prediction-submit-button" type="button" disabled={!predictionOpen || !selectedBucket || submittedSelection?.key === targetKey || submitBusy} onClick={submitPrediction}>
             {submitBusy ? 'Saving prediction…' : 'Submit prediction'}
           </button>}
@@ -228,7 +218,7 @@ export function PredictionPanel({
             </form>
           </details>}
           {!session && authError && <p className="prediction-submit-status error" role="alert">{authError}</p>}
-          {session && <button className="prediction-logout" type="button" onClick={() => { try { globalThis.localStorage?.removeItem(SESSION_KEY) } catch {} setSession(null); setSelected(null); setSubmittedSelection(null); setSubmitMessage(null) }}>Sign out</button>}
+          {session && <button className="prediction-logout" type="button" onClick={() => { clearAuthSession(); setSession(null); setSelected(null); setSubmittedSelection(null); setSubmitMessage(null) }}>Sign out</button>}
         </section>
 
         <section className="prediction-card leaderboard-card" aria-labelledby="prediction-leaderboard-heading">

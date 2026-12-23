@@ -233,6 +233,24 @@ describe('match REST and WebSocket synchronization', () => {
     harness.session.stop()
   })
 
+  it('forwards persisted chat messages without moving the delivery cursor', async () => {
+    const harness = createHarness()
+    const received = []
+    const unsubscribe = harness.session.subscribeChat((message) => received.push(message))
+    harness.session.start()
+    await waitFor(() => harness.connections.length === 1)
+    const message = {
+      id: 71, matchId: 'demo', text: 'Great cover drive!', createdAt: new Date().toISOString(),
+      user: { id: 7, name: 'Fan' },
+    }
+    harness.connections[0].frame({ type: 'chat_message', matchId: 'demo', message })
+
+    expect(received).toEqual([message])
+    expect(harness.session.getSnapshot().streamCursor).toBe(10)
+    unsubscribe()
+    harness.session.stop()
+  })
+
   it('does not let an older REST response replace newer live view watermarks', async () => {
     const harness = createHarness()
     harness.session.start()

@@ -6,6 +6,7 @@ import { Scorecard } from '../components/ScorecardTables.jsx'
 import { Scoreboard } from '../components/Scoreboard.jsx'
 import { MessagePanel } from '../components/StatusIndicator.jsx'
 import { PredictionPanel } from '../components/PredictionPanel.jsx'
+import { ChatPanel } from '../components/ChatPanel.jsx'
 import { useMatchSync } from '../lib/useMatchSync.js'
 
 function RetryButton({ onRetry }) {
@@ -22,7 +23,7 @@ function MatchDetailSkeleton() {
   )
 }
 
-export function MatchDetailView({ match, scorecard, balls = [], status, error, historyError, historyLoading, syncVersion = 0, leaderboardUpdate = null, onRetry, onRetryHistory }) {
+export function MatchDetailView({ match, scorecard, balls = [], status, error, historyError, historyLoading, syncVersion = 0, leaderboardUpdate = null, session, onRetry, onRetryHistory }) {
   const [activeView, setActiveView] = useState('live')
   if (!match || !scorecard) {
     const missing = error?.status === 404
@@ -84,6 +85,7 @@ export function MatchDetailView({ match, scorecard, balls = [], status, error, h
           <DeliveryFeed balls={balls} match={match} />
           {historyError && <p className="history-warning" role="status">Recent delivery history could not be loaded. Live deliveries will continue to appear. <button type="button" onClick={onRetryHistory}>Retry history</button></p>}
           {historyLoading && balls.length === 0 && <p className="history-loading" role="status">Loading recent delivery history…</p>}
+          <ChatPanel matchId={match.id} status={status} syncVersion={syncVersion} session={session} />
         </section>
       </div>
     </main>

@@ -102,6 +102,13 @@ function mergeBalls(current, incoming, limit = RECENT_BALL_COUNT) {
     .slice(-limit)
 }
 
+function validChatMessage(message, matchId) {
+  return Boolean(message && Number.isSafeInteger(message.id) && message.id > 0 && message.matchId === matchId &&
+    typeof message.text === 'string' && message.text.length > 0 && message.text.length <= 500 &&
+    Number.isSafeInteger(message.user?.id) && typeof message.user.name === 'string' &&
+    typeof message.createdAt === 'string' && Number.isFinite(Date.parse(message.createdAt)))
+}
+
 function findsScorecardPlayers(scorecard, event) {
   const innings = scorecard.innings.find((item) => item.number === event.innings && scorecard.cycle === event.cycle)
   return innings && innings.batting.some((row) => row.player.id === event.batsman.id) && innings.bowling.some((row) => row.player.id === event.bowler.id)
@@ -130,6 +137,7 @@ export class MatchSyncSession {
     this.matchWatermark = null
     this.scorecardWatermark = null
     this.listeners = new Set()
+    this.chatListeners = new Set()
     this.state = {
       status: 'loading',
       match: null,
@@ -151,6 +159,11 @@ export class MatchSyncSession {
   subscribe = (listener) => {
     this.listeners.add(listener)
     return () => this.listeners.delete(listener)
+  }
+
+  subscribeChat = (listener) => {
+    this.chatListeners.add(listener)
+    return () => this.chatListeners.delete(listener)
   }
 
   publish(next) {
@@ -245,6 +258,11 @@ export class MatchSyncSession {
 
   onFrame(frame, epoch) {
     if (!this.isCurrent(epoch)) return
+    if (frame.type === 'chat_message' && frame.matchId === this.matchId && validChatMessage(frame.message, this.matchId)) {
+      for (const listener of this.chatListeners) {
+        try { listener(frame.message) } catch { /* A chat view error must not affect delivery synchronization. */ }
+      }
+    }
     if (frame.type === 'leaderboard_update' && frame.matchId === this.matchId) {
       this.publish({ leaderboardUpdate: frame })
     }

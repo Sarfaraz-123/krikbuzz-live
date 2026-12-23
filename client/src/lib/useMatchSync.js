@@ -16,5 +16,5 @@ export function useMatchSync(matchId, apiClient = api) {
     return () => session.stop()
   }, [session])
 
-  return { ...snapshot, retry: () => session.retry(), retryHistory: () => session.retryHistory() }
+  return { ...snapshot, session, retry: () => session.retry(), retryHistory: () => session.retryHistory() }
 }

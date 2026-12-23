@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 const { getPrismaClient } = vi.hoisted(() => ({ getPrismaClient: vi.fn() }))
 vi.mock('../src/db/client.js', () => ({ getPrismaClient }))
 
-const { readMatchInterval, startSimulator, stopSimulator } = await import('../src/simulator/runner.js')
+const { readDeliveryInterval, readMatchInterval, startSimulator, stopSimulator } = await import('../src/simulator/runner.js')
 const { subscribeToBalls, subscribeToMatchEvents } = await import('../src/services/ballBus.js')
 
 afterEach(async () => {
@@ -20,6 +20,66 @@ describe('simulator delivery publication', () => {
     expect(readMatchInterval('3000')).toBe(3_000)
     expect(() => readMatchInterval('499')).toThrow('between 500 and 3000')
     expect(() => readMatchInterval('3001')).toThrow('between 500 and 3000')
+  })
+
+  it('defaults delivery scheduling to 2500ms and validates configured cadence', () => {
+    expect(readDeliveryInterval('')).toBe(2_500)
+    expect(readDeliveryInterval('2000')).toBe(2_000)
+    expect(readDeliveryInterval('3000')).toBe(3_000)
+    expect(() => readDeliveryInterval('499')).toThrow('between 500 and 3000')
+    expect(() => readDeliveryInterval('3001')).toThrow('between 500 and 3000')
+  })
+
+  it('accounts for transaction work in the elapsed-time active tick schedule', async () => {
+    vi.useFakeTimers()
+    const simulatorState = {
+      cycle: 1, inningsNumber: 1, inningsId: 10, battingTeamId: 1, bowlingTeamId: 2,
+      target: null, runs: 0, wickets: 0, legalBalls: 0,
+      strikerId: 11, nonStrikerId: 12, bowlerId: 21,
+      batterIds: [11, 12], bowlerIds: [21], nextBatterIndex: 2, bowlerIndex: 0,
+    }
+    const match = {
+      id: 'demo', status: 'live', currentCycle: 1, lastSeq: 0, teamAId: 1, teamBId: 2,
+      teamA: { players: [{ id: 11, name: 'Batter', battingOrder: 1, isBowler: true }, { id: 12, name: 'Partner', battingOrder: 2, isBowler: false }] },
+      teamB: { players: [{ id: 21, name: 'Bowler', battingOrder: 1, isBowler: true }] },
+      simulatorState,
+    }
+    const tx = {
+      $queryRaw: vi.fn().mockResolvedValue([{
+        id: 'demo', teamAId: 1, teamBId: 2, currentCycle: 1, lastSeq: 0, status: 'live',
+        simulatorState, teamAName: 'India', teamBName: 'Australia',
+      }]),
+      ball: { create: vi.fn().mockImplementation(async ({ data }) => ({
+        ...data, id: 1, createdAt: new Date('2026-12-24T06:00:00.000Z'),
+        striker: { id: data.strikerId, name: 'Batter' }, nonStriker: { id: data.nonStrikerId, name: 'Partner' }, bowler: { id: data.bowlerId, name: 'Bowler' },
+      })) },
+      innings: { update: vi.fn().mockResolvedValue(undefined) },
+      match: { update: vi.fn().mockResolvedValue(undefined) },
+    }
+    const starts = []
+    const prisma = {
+      match: { findUnique: vi.fn().mockResolvedValue(match) },
+      $transaction: vi.fn(async (callback) => {
+        starts.push(Date.now())
+        const result = await callback(tx)
+        if (starts.length === 1) await new Promise((resolve) => setTimeout(resolve, 250))
+        return result
+      }),
+    }
+    getPrismaClient.mockReturnValue(prisma)
+    await startSimulator('demo', { deliveryIntervalMs: 1_000, clock: () => Date.now() })
+    for (let index = 0; index < 12; index += 1) await Promise.resolve()
+    expect(starts).toHaveLength(1)
+    await vi.advanceTimersByTimeAsync(249)
+    expect(prisma.$transaction).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(prisma.$transaction).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(749)
+    expect(prisma.$transaction).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(prisma.$transaction).toHaveBeenCalledTimes(2)
+    expect(starts[1] - starts[0]).toBe(1_000)
+    await stopSimulator('demo')
   })
 
   it('publishes the shared ball event only after the database transaction resolves', async () => {
@@ -167,6 +227,7 @@ describe('simulator delivery publication', () => {
     const unsubscribe = subscribeToBalls((event) => events.push(event))
     await expect(startSimulator('demo', {
       deliveryIntervalMs: 1,
+      clock: () => Date.now(),
       deliveryPicker: () => ({ batRuns: 1, extras: 0, isLegal: true, isWicket: false }),
     })).resolves.toBe(true)
     for (let i = 0; i < 8; i += 1) await Promise.resolve()
@@ -203,7 +264,7 @@ describe('simulator delivery publication', () => {
     }
     getPrismaClient.mockReturnValue(prisma)
 
-    await expect(startSimulator('demo', { deliveryIntervalMs: 10 })).resolves.toBe(true)
+    await expect(startSimulator('demo', { deliveryIntervalMs: 10, clock: () => Date.now() })).resolves.toBe(true)
     expect(prisma.$transaction).toHaveBeenCalledOnce()
 
     let stopCompleted = false
@@ -308,6 +369,7 @@ describe('simulator delivery publication', () => {
     await expect(startSimulator('demo', {
       matchIntervalMs: 2_000,
       deliveryIntervalMs: 1_000,
+      clock: () => Date.now(),
       deliveryPicker: () => ({ batRuns: 1, extras: 0, isLegal: true, isWicket: false }),
     })).resolves.toBe(true)
     await firstEvent

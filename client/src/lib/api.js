@@ -129,6 +129,13 @@ export function createApiClient({
       Number.isSafeInteger(value.predictions))
   }
 
+  function isChatMessage(value, matchId) {
+    return Boolean(value && Number.isSafeInteger(value.id) && value.id > 0 && value.matchId === matchId &&
+      typeof value.text === 'string' && value.text.length > 0 && value.text.length <= 500 &&
+      typeof value.createdAt === 'string' && Number.isFinite(Date.parse(value.createdAt)) &&
+      Number.isSafeInteger(value.user?.id) && typeof value.user.name === 'string')
+  }
+
   return {
     async login(credentials, options) {
       const body = await request('/api/auth/login', { ...options, method: 'POST', body: credentials })
@@ -195,6 +202,30 @@ export function createApiClient({
       const body = await request(`/api/matches/${encodeURIComponent(id)}/leaderboard`, options)
       requireShape(body?.matchId === id && Array.isArray(body.leaderboard) && body.leaderboard.every(isLeaderboardRow), 'The leaderboard response is malformed.')
       return body.leaderboard
+    },
+    async getChatMessages(id, { limit = 50, beforeId, afterId, signal } = {}) {
+      if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100 || (beforeId !== undefined && afterId !== undefined)) {
+        throw new TypeError('Chat pagination parameters are invalid')
+      }
+      const query = new URLSearchParams({ limit: String(limit) })
+      if (beforeId !== undefined) query.set('beforeId', String(beforeId))
+      if (afterId !== undefined) query.set('afterId', String(afterId))
+      const body = await request(`/api/matches/${encodeURIComponent(id)}/chat?${query}`, { signal })
+      requireShape(body?.matchId === id && Array.isArray(body.messages) && body.messages.every((message) => isChatMessage(message, id)) &&
+        typeof body.hasMore === 'boolean' && (body.nextBeforeId === null || Number.isSafeInteger(body.nextBeforeId)) &&
+        (body.nextAfterId === null || Number.isSafeInteger(body.nextAfterId)), 'The chat history response is malformed.')
+      for (let index = 1; index < body.messages.length; index += 1) {
+        requireShape(body.messages[index - 1].id < body.messages[index].id, 'Chat messages must be strictly ordered.')
+      }
+      return body
+    },
+    async sendChatMessage(id, text, token, options = {}) {
+      if (typeof token !== 'string' || !token) throw new TypeError('A bearer token is required to send a chat message')
+      const body = await request(`/api/matches/${encodeURIComponent(id)}/chat`, {
+        ...options, method: 'POST', token, body: { text },
+      })
+      requireShape(isChatMessage(body?.message, id), 'The sent chat message response is malformed.')
+      return body.message
     },
   }
 }

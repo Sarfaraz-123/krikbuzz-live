@@ -251,6 +251,20 @@ export class MatchConnection {
       return
     }
 
+    if (frame.type === 'chat_message') {
+      const message = frame.message
+      if (frame.matchId !== this.matchId || message?.matchId !== this.matchId || !validCursor(message?.id) || message.id < 1 ||
+        typeof message.text !== 'string' || message.text.length < 1 || message.text.length > 500 ||
+        !validCursor(message.user?.id) || typeof message.user?.name !== 'string' ||
+        typeof message.createdAt !== 'string' || !Number.isFinite(Date.parse(message.createdAt))) {
+        throw new Error('Chat update did not match this match connection')
+      }
+      // Chat has its own persisted message-id cursor and does not participate
+      // in the sequence-numbered delivery stream.
+      this.onMessage(frame)
+      return
+    }
+
     if (frame.type === 'error') {
       const error = new Error(frame.message || 'WebSocket server error')
       error.code = frame.code

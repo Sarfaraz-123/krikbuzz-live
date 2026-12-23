@@ -315,6 +315,8 @@ export function createWebSocketHub({
 
   function broadcastMatchEvent(event) {
     if (closed || !event || typeof event.matchId !== 'string' || typeof event.type !== 'string') return
+    if (event.type === 'chat_message' &&
+        (event.message?.matchId !== event.matchId || event.message?.moderationStatus !== 'approved')) return
     const clients = clientsByMatch.get(event.matchId)
     if (!clients?.size) return
     let payload

@@ -221,12 +221,16 @@ describe('sequence-aware browser match connection', () => {
     await flushMessages()
     const chat = {
       type: 'chat_message', matchId: 'demo',
-      message: { id: 51, matchId: 'demo', text: 'Nice shot!', createdAt: new Date().toISOString(), user: { id: 7, name: 'Fan' } },
+      message: { id: 51, matchId: 'demo', text: 'Nice shot!', moderationStatus: 'approved', createdAt: new Date().toISOString(), user: { id: 7, name: 'Fan' } },
     }
     socket.message(chat)
     await flushMessages()
 
+    socket.message({ ...chat, message: { ...chat.message, moderationStatus: 'pending' } })
+    await flushMessages()
+
     expect(receivedFrames.at(-1)).toEqual(chat)
+    expect(receivedFrames.filter((frame) => frame.type === 'chat_message')).toHaveLength(1)
     expect(value.snapshot()).toMatchObject({ cursor: 14, state: 'connected' })
     expect(FakeSocket.instances).toHaveLength(1)
     value.stop()

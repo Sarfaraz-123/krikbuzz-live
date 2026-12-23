@@ -2,10 +2,11 @@ import { describe, expect, it, vi } from 'vitest'
 import { ApiError, createApiClient, createWebSocketUrl } from './api.js'
 import { matchDetailFixtures, scorecardFixtures } from '../data/fixtures.js'
 
-function response(body, { ok = true, status = 200, json = true } = {}) {
+function response(body, { ok = true, status = 200, json = true, retryAfter = null } = {}) {
   return {
     ok,
     status,
+    headers: { get: (name) => name.toLowerCase() === 'retry-after' ? retryAfter : null },
     json: json ? async () => body : async () => { throw new SyntaxError('bad json') },
   }
 }
@@ -93,23 +94,39 @@ describe('frontend API client', () => {
 
   it('loads ordered bounded chat history and posts a fan message with bearer authentication', async () => {
     const messages = [
-      { id: 8, matchId: 'demo', text: 'What a shot!', createdAt: new Date(1_700_000_000_008).toISOString(), user: { id: 7, name: 'Fan' } },
-      { id: 9, matchId: 'demo', text: 'Great over', createdAt: new Date(1_700_000_000_009).toISOString(), user: { id: 8, name: 'Another fan' } },
+      { id: 8, matchId: 'demo', text: 'What a shot!', moderationStatus: 'approved', createdAt: new Date(1_700_000_000_008).toISOString(), user: { id: 7, name: 'Fan' } },
+      { id: 9, matchId: 'demo', text: 'Great over', moderationStatus: 'approved', createdAt: new Date(1_700_000_000_009).toISOString(), user: { id: 8, name: 'Another fan' } },
     ]
+    const pending = { ...messages[1], moderationStatus: 'pending' }
     const fetchImpl = vi.fn()
       .mockResolvedValueOnce(response({ matchId: 'demo', messages, hasMore: true, nextBeforeId: 8, nextAfterId: null }))
       .mockResolvedValueOnce(response({ matchId: 'demo', messages: [messages[1]], hasMore: true, nextBeforeId: null, nextAfterId: 9 }))
-      .mockResolvedValueOnce(response({ message: messages[1] }, { status: 201 }))
+      .mockResolvedValueOnce(response({ message: pending }, { status: 201 }))
+      .mockResolvedValueOnce(response({ matchId: 'demo', messages: [pending], hasMore: false, nextBeforeId: null }))
+      .mockResolvedValueOnce(response({ message: messages[1] }))
     const client = createApiClient({ fetchImpl })
     await expect(client.getChatMessages('demo', { limit: 2 })).resolves.toMatchObject({ messages, hasMore: true })
     await expect(client.getChatMessages('demo', { afterId: 8, limit: 1 })).resolves.toMatchObject({ nextAfterId: 9 })
-    await expect(client.sendChatMessage('demo', 'Great over', 'jwt-test')).resolves.toEqual(messages[1])
+    await expect(client.sendChatMessage('demo', 'Great over', 'jwt-test')).resolves.toEqual(pending)
+    await expect(client.getPendingChatMessages('demo', 'jwt-test')).resolves.toMatchObject({ messages: [pending] })
+    await expect(client.moderateChatMessage('demo', 9, 'approve', 'jwt-test')).resolves.toEqual(messages[1])
 
     expect(fetchImpl.mock.calls.map(([url]) => url)).toEqual([
       '/api/matches/demo/chat?limit=2', '/api/matches/demo/chat?limit=1&afterId=8', '/api/matches/demo/chat',
+      '/api/matches/demo/chat/moderation?limit=50', '/api/matches/demo/chat/9/moderation',
     ])
     expect(fetchImpl.mock.calls[2][1].headers.Authorization).toBe('Bearer jwt-test')
     expect(fetchImpl.mock.calls[2][1].body).toBe(JSON.stringify({ text: 'Great over' }))
+    expect(fetchImpl.mock.calls[4][1].headers.Authorization).toBe('Bearer jwt-test')
+    expect(fetchImpl.mock.calls[4][1].body).toBe(JSON.stringify({ action: 'approve' }))
+    expect(fetchImpl.mock.calls[4][1].method).toBe('PATCH')
+  })
+
+  it('exposes the server Retry-After value for chat rate-limit feedback', async () => {
+    const client = createApiClient({ fetchImpl: vi.fn().mockResolvedValue(response(
+      { error: 'You are sending messages too quickly.' }, { ok: false, status: 429, retryAfter: '7' },
+    )) })
+    await expect(client.sendChatMessage('demo', 'Hello', 'jwt-test')).rejects.toMatchObject({ status: 429, retryAfterSeconds: 7 })
   })
 
   it('builds same-origin development and HTTPS production socket URLs without secrets', () => {

@@ -22,8 +22,8 @@ describe('simulator delivery publication', () => {
     expect(() => readMatchInterval('3001')).toThrow('between 500 and 3000')
   })
 
-  it('defaults delivery scheduling to 2500ms and validates configured cadence', () => {
-    expect(readDeliveryInterval('')).toBe(2_500)
+  it('defaults delivery scheduling to 2000ms and validates configured cadence', () => {
+    expect(readDeliveryInterval('')).toBe(2_000)
     expect(readDeliveryInterval('2000')).toBe(2_000)
     expect(readDeliveryInterval('3000')).toBe(3_000)
     expect(() => readDeliveryInterval('499')).toThrow('between 500 and 3000')

@@ -606,8 +606,8 @@ describe('WebSocket replay and live delivery hub', () => {
     const { socket: otherSocket } = await connectAndSync(`${url}/ws?matchId=other&since=0`)
     expect((await nextMessage(socket)).type).toBe('subscribed')
     await pageStarted.promise
-    const first = { type: 'chat_message', matchId: 'demo', message: { id: 31, matchId: 'demo', text: 'First' } }
-    const second = { type: 'chat_message', matchId: 'demo', message: { id: 32, matchId: 'demo', text: 'Second' } }
+    const first = { type: 'chat_message', matchId: 'demo', message: { id: 31, matchId: 'demo', text: 'First', moderationStatus: 'approved' } }
+    const second = { type: 'chat_message', matchId: 'demo', message: { id: 32, matchId: 'demo', text: 'Second', moderationStatus: 'approved' } }
     publishMatchEvent(first)
     publishMatchEvent(second)
     const otherIsolated = noMessageWithin(otherSocket)
@@ -630,7 +630,7 @@ describe('WebSocket replay and live delivery hub', () => {
     const { socket: unrelated } = await connectAndSync(`${url}/ws?matchId=other&since=0`)
     const frame = {
       type: 'chat_message', matchId: 'demo',
-      message: { id: 88, matchId: 'demo', text: 'Match point!', user: { id: 8, name: 'Fan' }, createdAt: new Date().toISOString() },
+      message: { id: 88, matchId: 'demo', text: 'Match point!', moderationStatus: 'approved', user: { id: 8, name: 'Fan' }, createdAt: new Date().toISOString() },
     }
     const firstReceived = nextMessage(first)
     const secondReceived = nextMessage(second)
@@ -643,6 +643,17 @@ describe('WebSocket replay and live delivery hub', () => {
     first.close()
     second.close()
     unrelated.close()
+    await waitForClientCount(hub, 'demo', 0)
+  })
+
+  it('never broadcasts pending or rejected chat messages', async () => {
+    const { url, hub } = await startHarness({ matchStates: { demo: 0 } })
+    const { socket } = await connectAndSync(`${url}/ws?matchId=demo&since=0`)
+    const noPendingFrame = noMessageWithin(socket)
+    publishMatchEvent({ type: 'chat_message', matchId: 'demo', message: { id: 90, matchId: 'demo', moderationStatus: 'pending', text: 'pending' } })
+    publishMatchEvent({ type: 'chat_message', matchId: 'demo', message: { id: 91, matchId: 'demo', moderationStatus: 'rejected', text: 'rejected' } })
+    await noPendingFrame
+    socket.close()
     await waitForClientCount(hub, 'demo', 0)
   })
 

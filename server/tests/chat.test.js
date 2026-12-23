@@ -2,37 +2,42 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import request from 'supertest'
 import jwt from 'jsonwebtoken'
 import { createApp } from '../src/app.js'
+import { createChatRateLimiter } from '../src/services/chatRateLimit.js'
 
 const testSecret = 'chat-test-secret-long-enough-for-a-test-only-token'
 const fan = { id: 7, email: 'fan@example.test', name: 'Krik Fan', role: 'fan' }
+const admin = { id: 8, email: 'admin@example.test', name: 'Match Admin', role: 'admin' }
 const stamp = new Date('2026-12-24T06:00:00.000Z')
 
 afterEach(() => vi.unstubAllEnvs())
 
-function makeApp({ rows = [], match = { id: 'demo' }, createMessage, authUser = fan } = {}) {
+function makeApp({ rows = [], match = { id: 'demo' }, createMessage, chatRateLimiter } = {}) {
   vi.stubEnv('JWT_SECRET', testSecret)
   const prisma = {
     match: { findUnique: vi.fn().mockImplementation(({ where }) => Promise.resolve(where.id === 'demo' ? match : null)) },
-    user: { findUnique: vi.fn().mockResolvedValue(authUser) },
+    user: { findUnique: vi.fn().mockImplementation(({ where }) => Promise.resolve(where.id === fan.id ? fan : admin)) },
     message: {
       findMany: vi.fn().mockResolvedValue(rows),
       create: vi.fn(createMessage ?? (async ({ data }) => ({
-        id: 9, matchId: data.matchId, text: data.text, createdAt: stamp, user: { id: fan.id, name: fan.name },
+        id: 9, matchId: data.matchId, text: data.text, moderationStatus: data.moderationStatus,
+        createdAt: stamp, user: { id: fan.id, name: fan.name },
       }))),
+      updateMany: vi.fn().mockResolvedValue({ count: 0 }),
+      findUnique: vi.fn().mockResolvedValue(null),
     },
   }
   const publisher = vi.fn()
-  const app = createApp({ prismaProvider: () => prisma, simulatorStarter: vi.fn(), matchEventPublisher: publisher })
-  const token = jwt.sign({ sub: String(fan.id) }, testSecret)
-  return { app, prisma, publisher, token }
+  const app = createApp({ prismaProvider: () => prisma, simulatorStarter: vi.fn(), matchEventPublisher: publisher, chatRateLimiter })
+  const tokenFor = (user) => jwt.sign({ sub: String(user.id) }, testSecret)
+  return { app, prisma, publisher, token: tokenFor(fan), fanToken: tokenFor(fan), adminToken: tokenFor(admin) }
 }
 
 describe('match chat APIs', () => {
-  it('returns the newest bounded public history in chronological order', async () => {
+  it('returns only approved public history in chronological order', async () => {
     const rows = [
-      { id: 12, matchId: 'demo', text: 'third', createdAt: stamp, user: fan },
-      { id: 11, matchId: 'demo', text: 'second', createdAt: stamp, user: fan },
-      { id: 10, matchId: 'demo', text: 'oldest selected', createdAt: stamp, user: fan },
+      { id: 12, matchId: 'demo', text: 'third', moderationStatus: 'approved', createdAt: stamp, user: fan },
+      { id: 11, matchId: 'demo', text: 'second', moderationStatus: 'approved', createdAt: stamp, user: fan },
+      { id: 10, matchId: 'demo', text: 'oldest selected', moderationStatus: 'approved', createdAt: stamp, user: fan },
     ]
     const { app, prisma } = makeApp({ rows })
     const response = await request(app).get('/api/matches/demo/chat?limit=2')
@@ -40,16 +45,19 @@ describe('match chat APIs', () => {
     expect(response.status).toBe(200)
     expect(response.body).toMatchObject({ matchId: 'demo', hasMore: true, nextBeforeId: 11, nextAfterId: null })
     expect(response.body.messages.map(({ id }) => id)).toEqual([11, 12])
-    expect(prisma.message.findMany).toHaveBeenCalledWith(expect.objectContaining({ orderBy: { id: 'desc' }, take: 3 }))
+    expect(response.body.messages.every(({ moderationStatus }) => moderationStatus === 'approved')).toBe(true)
+    expect(prisma.message.findMany).toHaveBeenCalledWith(expect.objectContaining({
+      where: { matchId: 'demo', moderationStatus: 'approved' }, orderBy: { id: 'desc' }, take: 3,
+    }))
   })
 
-  it('paginates older and missed messages using independent cursors', async () => {
-    const older = { id: 7, matchId: 'demo', text: 'older', createdAt: stamp, user: fan }
+  it('paginates older and missed approved messages using independent cursors', async () => {
+    const older = { id: 7, matchId: 'demo', text: 'older', moderationStatus: 'approved', createdAt: stamp, user: fan }
     const { app, prisma } = makeApp({ rows: [older] })
     const olderResponse = await request(app).get('/api/matches/demo/chat?beforeId=8&limit=1')
     expect(olderResponse.status).toBe(200)
-    expect(olderResponse.body.messages).toEqual([{ id: older.id, matchId: older.matchId, text: older.text, createdAt: stamp.toISOString(), user: { id: fan.id, name: fan.name } }])
-    expect(prisma.message.findMany).toHaveBeenLastCalledWith(expect.objectContaining({ where: expect.objectContaining({ id: { lt: 8 } }), orderBy: { id: 'desc' } }))
+    expect(olderResponse.body.messages[0]).toMatchObject({ id: 7, moderationStatus: 'approved' })
+    expect(prisma.message.findMany).toHaveBeenLastCalledWith(expect.objectContaining({ where: expect.objectContaining({ id: { lt: 8 } }) }))
 
     const missed = { ...older, id: 9, text: 'missed while reconnecting' }
     prisma.message.findMany.mockResolvedValueOnce([missed])
@@ -59,46 +67,121 @@ describe('match chat APIs', () => {
     expect(prisma.message.findMany).toHaveBeenLastCalledWith(expect.objectContaining({ where: expect.objectContaining({ id: { gt: 8 } }), orderBy: { id: 'asc' } }))
   })
 
-  it('validates cursors, limits, and known match IDs', async () => {
-    const { app } = makeApp()
+  it('validates cursors, limits, message IDs, and known match IDs', async () => {
+    const { app, adminToken } = makeApp()
     expect((await request(app).get('/api/matches/demo/chat?limit=101')).status).toBe(400)
     expect((await request(app).get('/api/matches/demo/chat?beforeId=4&afterId=5')).status).toBe(400)
     expect((await request(app).get('/api/matches/missing/chat')).status).toBe(404)
+    expect((await request(app).patch('/api/matches/demo/chat/invalid/moderation').set('Authorization', `Bearer ${adminToken}`).send({ action: 'approve' })).status).toBe(400)
   })
 
-  it('requires an authenticated fan and validates content before persisting', async () => {
+  it('requires a fan and rejects empty, whitespace-only, long, or malformed messages', async () => {
     const { app, prisma, token } = makeApp()
     expect((await request(app).post('/api/matches/demo/chat').send({ text: 'hello' })).status).toBe(401)
+    expect((await request(app).post('/api/matches/demo/chat').set('Authorization', `Bearer ${token}`).send({ text: '' })).status).toBe(400)
     expect((await request(app).post('/api/matches/demo/chat').set('Authorization', `Bearer ${token}`).send({ text: '   ' })).status).toBe(400)
     expect((await request(app).post('/api/matches/demo/chat').set('Authorization', `Bearer ${token}`).send({ text: 'x'.repeat(501) })).status).toBe(400)
+    expect((await request(app).post('/api/matches/demo/chat').set('Authorization', `Bearer ${token}`).send({ text: 'ok', role: 'admin' })).status).toBe(400)
     expect(prisma.message.create).not.toHaveBeenCalled()
   })
 
-  it('rejects authenticated admin accounts from the fan chat', async () => {
-    const admin = { ...fan, role: 'admin' }
-    const { app, prisma } = makeApp({ authUser: admin })
-    const token = jwt.sign({ sub: String(admin.id) }, testSecret)
-    const response = await request(app).post('/api/matches/demo/chat')
-      .set('Authorization', `Bearer ${token}`).send({ text: 'Hello fans' })
-    expect(response.status).toBe(403)
-    expect(prisma.message.create).not.toHaveBeenCalled()
+  it('enforces the per-user five-message sliding window and returns Retry-After', async () => {
+    let now = 500
+    const limiter = createChatRateLimiter({ limit: 2, windowMs: 10_000, clock: () => now })
+    const { app, prisma, publisher, token } = makeApp({ chatRateLimiter: limiter })
+    const post = () => request(app).post('/api/matches/demo/chat').set('Authorization', `Bearer ${token}`).send({ text: 'Good ball' })
+
+    expect((await post()).status).toBe(201)
+    expect((await post()).status).toBe(201)
+    const limited = await post()
+    expect(limited.status).toBe(429)
+    expect(limited.headers['retry-after']).toBe('10')
+    expect(limited.body.error).toMatch(/too quickly/i)
+    expect(prisma.message.create).toHaveBeenCalledTimes(2)
+    expect(publisher).not.toHaveBeenCalled()
+
+    now += 10_000
+    expect((await post()).status).toBe(201)
   })
 
-  it('commits a fan message before publishing it to match subscribers', async () => {
+  it('creates pending messages and does not expose or broadcast them before approval', async () => {
     const order = []
-    const row = { id: 21, matchId: 'demo', text: 'Six!', createdAt: stamp, user: { id: fan.id, name: fan.name } }
-    const { app, publisher, token } = makeApp({ createMessage: async ({ data }) => {
-      order.push('persisted')
-      expect(data).toMatchObject({ matchId: 'demo', userId: fan.id, text: 'Six!', moderationStatus: 'approved' })
-      return row
+    const { app, prisma, publisher, fanToken } = makeApp({ createMessage: async ({ data }) => {
+      order.push('persisted-pending')
+      expect(data).toMatchObject({ matchId: 'demo', userId: fan.id, text: 'Six!', moderationStatus: 'pending' })
+      return { id: 21, matchId: 'demo', text: data.text, moderationStatus: data.moderationStatus, createdAt: stamp, user: fan }
     } })
     publisher.mockImplementation(() => order.push('broadcast'))
     const response = await request(app).post('/api/matches/demo/chat')
-      .set('Authorization', `Bearer ${token}`).send({ text: ' Six! ' })
+      .set('Authorization', `Bearer ${fanToken}`).send({ text: ' Six! ' })
 
     expect(response.status).toBe(201)
-    expect(response.body.message).toMatchObject({ id: 21, matchId: 'demo', text: 'Six!', user: { id: 7, name: 'Krik Fan' } })
-    expect(order).toEqual(['persisted', 'broadcast'])
-    expect(publisher).toHaveBeenCalledWith({ type: 'chat_message', matchId: 'demo', message: expect.objectContaining({ id: 21 }) })
+    expect(response.body.message).toMatchObject({ id: 21, moderationStatus: 'pending', text: 'Six!' })
+    expect(order).toEqual(['persisted-pending'])
+    expect(publisher).not.toHaveBeenCalled()
+    expect(prisma.message.create).toHaveBeenCalledTimes(1)
+  })
+
+  it('serves a bounded pending queue only to admins', async () => {
+    const row = { id: 7, matchId: 'demo', text: 'Pending', moderationStatus: 'pending', createdAt: stamp, user: fan }
+    const { app, prisma, fanToken, adminToken } = makeApp({ rows: [row] })
+    expect((await request(app).get('/api/matches/demo/chat/moderation')).status).toBe(401)
+    expect((await request(app).get('/api/matches/demo/chat/moderation').set('Authorization', `Bearer ${fanToken}`)).status).toBe(403)
+    expect((await request(app).post('/api/matches/demo/chat').set('Authorization', `Bearer ${adminToken}`).send({ text: 'Admin cannot send' })).status).toBe(403)
+    const response = await request(app).get('/api/matches/demo/chat/moderation?limit=1')
+      .set('Authorization', `Bearer ${adminToken}`)
+    expect(response.status).toBe(200)
+    expect(response.body.messages).toMatchObject([{ id: 7, moderationStatus: 'pending' }])
+    expect(prisma.message.findMany).toHaveBeenLastCalledWith(expect.objectContaining({
+      where: { matchId: 'demo', moderationStatus: 'pending' }, orderBy: { id: 'desc' }, take: 2,
+    }))
+  })
+
+  it('approves a pending message before broadcasting once and makes repeated approval idempotent', async () => {
+    const order = []
+    let status = 'pending'
+    const row = () => ({ id: 33, matchId: 'demo', text: 'Safe message', moderationStatus: status, createdAt: stamp, user: fan })
+    const { app, prisma, publisher, adminToken } = makeApp()
+    prisma.message.updateMany.mockImplementation(async ({ data }) => {
+      if (status !== 'pending') return { count: 0 }
+      status = data.moderationStatus
+      order.push(`updated:${status}`)
+      return { count: 1 }
+    })
+    prisma.message.findUnique.mockImplementation(async () => { order.push(`read:${status}`); return row() })
+    publisher.mockImplementation((event) => order.push(`broadcast:${event.message.moderationStatus}`))
+
+    const first = await request(app).patch('/api/matches/demo/chat/33/moderation')
+      .set('Authorization', `Bearer ${adminToken}`).send({ action: 'approve' })
+    const repeated = await request(app).patch('/api/matches/demo/chat/33/moderation')
+      .set('Authorization', `Bearer ${adminToken}`).send({ action: 'approve' })
+
+    expect(first.status).toBe(200)
+    expect(first.body.message.moderationStatus).toBe('approved')
+    expect(repeated.status).toBe(200)
+    expect(publisher).toHaveBeenCalledTimes(1)
+    expect(order.indexOf('broadcast:approved')).toBeGreaterThan(order.indexOf('updated:approved'))
+  })
+
+  it('rejects messages without broadcasting and prevents opposite repeat decisions', async () => {
+    let status = 'pending'
+    const { app, publisher, adminToken, prisma } = makeApp()
+    prisma.message.updateMany.mockImplementation(async ({ data }) => {
+      if (status !== 'pending') return { count: 0 }
+      status = data.moderationStatus
+      return { count: 1 }
+    })
+    prisma.message.findUnique.mockImplementation(async () => ({
+      id: 44, matchId: 'demo', text: 'Rejected content', moderationStatus: status, createdAt: stamp, user: fan,
+    }))
+
+    const rejected = await request(app).patch('/api/matches/demo/chat/44/moderation')
+      .set('Authorization', `Bearer ${adminToken}`).send({ action: 'reject' })
+    const conflicting = await request(app).patch('/api/matches/demo/chat/44/moderation')
+      .set('Authorization', `Bearer ${adminToken}`).send({ action: 'approve' })
+    expect(rejected.status).toBe(200)
+    expect(rejected.body.message.moderationStatus).toBe('rejected')
+    expect(conflicting.status).toBe(409)
+    expect(publisher).not.toHaveBeenCalled()
   })
 })

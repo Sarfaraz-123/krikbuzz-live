@@ -6,7 +6,7 @@ import { diagnosticsMiddleware } from './diagnostics.js'
 import { createAuthRouter } from './routes/auth.js'
 import { createMatchRouter } from './routes/matches.js'
 
-export function createApp({ prismaProvider = getPrismaClient, simulatorStarter, matchEventPublisher } = {}) {
+export function createApp({ prismaProvider = getPrismaClient, simulatorStarter, matchEventPublisher, chatRateLimiter } = {}) {
   const app = express()
   app.disable('x-powered-by')
   app.use(cors())
@@ -15,7 +15,7 @@ export function createApp({ prismaProvider = getPrismaClient, simulatorStarter, 
 
   app.get('/api/health', (_req, res) => res.json({ status: 'ok' }))
   app.use('/api/auth', createAuthRouter(prismaProvider))
-  app.use('/api/matches', createMatchRouter({ prismaProvider, simulatorStarter, matchEventPublisher }))
+  app.use('/api/matches', createMatchRouter({ prismaProvider, simulatorStarter, matchEventPublisher, chatRateLimiter }))
   app.use((_req, _res, next) => next(Object.assign(new Error('Not found'), { status: 404 })))
   app.use((error, req, res, next) => {
     if (error.status === 404 && !(error instanceof HttpError)) return res.status(404).json({ error: 'Not found' })

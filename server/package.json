@@ -12,6 +12,7 @@
     "verify:rest-load": "node scripts/verify-rest-load.mjs",
     "verify:websocket-load": "node scripts/verify-websocket-load.mjs",
     "verify:delivery-cadence": "node scripts/verify-delivery-cadence.mjs",
+    "verify:chat-db": "node scripts/verify-chat-db.mjs",
     "verify:predictions-db": "node scripts/verify-predictions-db.mjs",
     "seed": "node prisma/seed.js",
     "db:generate": "prisma generate --config prisma7.config.ts",

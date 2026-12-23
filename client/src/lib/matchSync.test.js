@@ -240,7 +240,7 @@ describe('match REST and WebSocket synchronization', () => {
     harness.session.start()
     await waitFor(() => harness.connections.length === 1)
     const message = {
-      id: 71, matchId: 'demo', text: 'Great cover drive!', createdAt: new Date().toISOString(),
+      id: 71, matchId: 'demo', text: 'Great cover drive!', moderationStatus: 'approved', createdAt: new Date().toISOString(),
       user: { id: 7, name: 'Fan' },
     }
     harness.connections[0].frame({ type: 'chat_message', matchId: 'demo', message })

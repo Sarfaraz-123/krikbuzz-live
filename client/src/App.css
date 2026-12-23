@@ -288,6 +288,17 @@
 .chat-auth-form label:first-child:nth-last-child(3) { grid-column: 1 / -1; }
 .chat-auth-form input { width: 100%; min-width: 0; min-height: 35px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 7px; background: var(--surface); color: var(--text); font-size: 11px; }
 .chat-auth-form > button { grid-column: 1 / -1; }
+.chat-moderation { display: grid; gap: 8px; margin-top: 10px; padding-top: 9px; border-top: 1px solid var(--line); }
+.chat-moderation-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.chat-moderation-heading h3 { margin: 0; color: var(--text); font-size: 12px; }
+.chat-moderation-heading button { min-height: 32px; padding: 5px 10px; border: 1px solid var(--line); border-radius: 7px; background: var(--surface); color: var(--brand-hover); font-size: 10px; font-weight: 700; cursor: pointer; }
+.chat-moderation-heading button:disabled { color: var(--muted); cursor: wait; }
+.chat-pending-message { min-width: 0; padding: 9px 10px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface); }
+.chat-pending-message > p { overflow-wrap: anywhere; margin: 5px 0 9px; color: var(--text); font-size: 11px; line-height: 1.45; white-space: pre-wrap; }
+.chat-moderation-actions { display: flex; flex-wrap: wrap; gap: 7px; }
+.chat-moderation-actions button { min-width: 82px; min-height: 35px; padding: 6px 11px; border: 1px solid var(--brand-hover); border-radius: 7px; background: var(--brand-hover); color: var(--on-dark); font-size: 10px; font-weight: 750; cursor: pointer; }
+.chat-moderation-actions .chat-reject-button { border-color: var(--red-border); background: var(--red-soft); color: var(--red-ink); }
+.chat-moderation-actions button:disabled { border-color: var(--line); background: var(--surface-highlight); color: var(--muted); cursor: wait; }
 .chat-error, .chat-success { margin: 7px 0 0; font-size: 10px; }
 .chat-error { color: var(--red-ink); }
 .chat-error button { margin-left: 4px; border: 0; background: transparent; color: var(--brand-hover); font: inherit; font-weight: 750; text-decoration: underline; cursor: pointer; }

@@ -30,6 +30,18 @@ export function ChatPanel({ matchId, status = 'disconnected', syncVersion = 0, s
   const [sending, setSending] = useState(false)
   const [sendError, setSendError] = useState('')
   const [sendSuccess, setSendSuccess] = useState('')
+  const [pendingMessages, setPendingMessages] = useState([])
+  const [moderationLoading, setModerationLoading] = useState(false)
+  const [moderationLoadedKey, setModerationLoadedKey] = useState(null)
+  const [moderationError, setModerationError] = useState('')
+  const [moderationBusyId, setModerationBusyId] = useState(null)
+  const [moderationSuccess, setModerationSuccess] = useState('')
+  const [moderationHasOlder, setModerationHasOlder] = useState(false)
+  const [moderationRefresh, setModerationRefresh] = useState(0)
+  const moderationRequestKey = authSession?.user?.role === 'admin' && authSession.token
+    ? `${matchId}:${authSession.token}:${moderationRefresh}`
+    : ''
+  const moderationQueueLoading = Boolean(moderationRequestKey && moderationLoadedKey !== moderationRequestKey)
   const [authMode, setAuthMode] = useState('login')
   const [authBusy, setAuthBusy] = useState(false)
   const [authError, setAuthError] = useState('')
@@ -66,6 +78,31 @@ export function ChatPanel({ matchId, status = 'disconnected', syncVersion = 0, s
     })
     return () => { active = false; controller.abort() }
   }, [acceptMessages, apiClient, matchId])
+
+  useEffect(() => {
+    let active = true
+    if (authSession?.user?.role !== 'admin' || !authSession.token) {
+      return undefined
+    }
+    apiClient.getPendingChatMessages(matchId, authSession.token)
+      .then((page) => {
+        if (!active) return
+        setPendingMessages(page.messages)
+        setModerationHasOlder(page.hasMore)
+        setModerationError('')
+      })
+      .catch((error) => {
+        if (!active) return
+        if (error?.status === 401) {
+          clearAuthSession()
+          setAuthSession(null)
+          setAuthError('Your moderator session expired. Sign in again to review messages.')
+        }
+        setModerationError(error.message || 'Pending messages could not be loaded.')
+      })
+      .finally(() => { if (active) setModerationLoadedKey(moderationRequestKey) })
+    return () => { active = false }
+  }, [apiClient, authSession?.token, authSession?.user?.role, matchId, moderationRefresh, moderationRequestKey, setAuthSession])
 
   useEffect(() => {
     if (!matchSession?.subscribeChat) return undefined
@@ -119,8 +156,8 @@ export function ChatPanel({ matchId, status = 'disconnected', syncVersion = 0, s
     if (authMode === 'signup') credentials.name = String(form.get('name') || '').trim()
     try {
       const result = authMode === 'signup' ? await apiClient.signup(credentials) : await apiClient.login(credentials)
-      if (result.user.role !== 'fan') {
-        setAuthError('Match chat is available to fan accounts.')
+      if (!['fan', 'admin'].includes(result.user.role)) {
+        setAuthError('This account does not have access to match chat.')
         return
       }
       const next = { token: result.token, user: result.user }
@@ -143,19 +180,65 @@ export function ChatPanel({ matchId, status = 'disconnected', syncVersion = 0, s
     setSendSuccess('')
     try {
       const message = await apiClient.sendChatMessage(matchId, messageText, authSession.token)
-      acceptMessages([message])
       setText('')
-      setSendSuccess('Message sent.')
+      if (message.moderationStatus === 'approved') {
+        acceptMessages([message])
+        setSendSuccess('Message sent.')
+      } else {
+        setSendSuccess('Message sent for moderator review.')
+      }
     } catch (error) {
       if (error?.status === 401) {
         clearAuthSession()
         setAuthSession(null)
         setSendError('Your session expired. Sign in again to send a message.')
+      } else if (error?.status === 429) {
+        const wait = error.retryAfterSeconds ? ` Try again in ${error.retryAfterSeconds} seconds.` : ' Please try again shortly.'
+        setSendError(`You are sending messages too quickly.${wait}`)
       } else {
         setSendError(error.message || 'Message could not be sent. Please try again.')
       }
     } finally {
       setSending(false)
+    }
+  }
+
+  async function loadOlderPending() {
+    const beforeId = pendingMessages[0]?.id
+    if (!beforeId || moderationLoading || !authSession?.token) return
+    setModerationLoading(true)
+    setModerationError('')
+    try {
+      const page = await apiClient.getPendingChatMessages(matchId, authSession.token, { beforeId })
+      setPendingMessages((current) => [...page.messages, ...current.filter((message) => message.id >= beforeId)])
+      setModerationHasOlder(page.hasMore)
+    } catch (error) {
+      setModerationError(error.message || 'Older pending messages could not be loaded.')
+    } finally {
+      setModerationLoading(false)
+    }
+  }
+
+  async function moderateMessage(messageId, action) {
+    if (!authSession?.token || authSession.user.role !== 'admin' || moderationBusyId !== null) return
+    setModerationBusyId(messageId)
+    setModerationError('')
+    setModerationSuccess('')
+    try {
+      const message = await apiClient.moderateChatMessage(matchId, messageId, action, authSession.token)
+      setPendingMessages((current) => current.filter((entry) => entry.id !== messageId))
+      setModerationSuccess(action === 'approve' ? 'Message approved and published.' : 'Message rejected.')
+      if (action === 'approve') acceptMessages([message])
+    } catch (error) {
+      if (error?.status === 401) {
+        clearAuthSession()
+        setAuthSession(null)
+        setAuthError('Your moderator session expired. Sign in again to review messages.')
+      }
+      setModerationError(error.message || 'Moderation action failed.')
+      if (error?.status === 409) setModerationRefresh((value) => value + 1)
+    } finally {
+      setModerationBusyId(null)
     }
   }
 
@@ -180,9 +263,24 @@ export function ChatPanel({ matchId, status = 'disconnected', syncVersion = 0, s
 
       {authSession?.user?.role === 'fan' ? <form className="chat-compose" onSubmit={sendMessage}>
         <label className="sr-only" htmlFor="match-chat-message">Your message</label>
-        <textarea id="match-chat-message" value={text} maxLength={CHAT_MESSAGE_LIMIT} rows={2} placeholder="Share a thought about the match…" onChange={(event) => { setText(event.target.value); setSendError(''); setSendSuccess('') }} />
+        <textarea id="match-chat-message" value={text} maxLength={CHAT_MESSAGE_LIMIT} rows={2} placeholder="Share a thought about the match…" onChange={(event) => { const value = event.target.value; setText(value); setSendError(value.length > 0 && !value.trim() ? 'Message cannot be blank.' : ''); setSendSuccess('') }} />
         <div className="chat-compose-footer"><span>{text.length}/{CHAT_MESSAGE_LIMIT}</span><button type="submit" disabled={sending || !text.trim()}><Send size={14} aria-hidden="true" /> {sending ? 'Sending…' : 'Send'}</button></div>
-      </form> : <details className="chat-auth">
+      </form> : authSession?.user?.role === 'admin' ? <section className="chat-moderation" aria-labelledby="chat-moderation-heading">
+        <div className="chat-moderation-heading"><h3 id="chat-moderation-heading">Pending messages</h3><button type="button" onClick={() => setModerationRefresh((value) => value + 1)} disabled={moderationQueueLoading || moderationLoading}>Refresh</button></div>
+        {moderationQueueLoading && pendingMessages.length === 0 && <p className="chat-state" role="status">Loading pending messages…</p>}
+        {!moderationQueueLoading && !moderationLoading && !moderationError && pendingMessages.length === 0 && <p className="chat-state">No messages are waiting for review.</p>}
+        {pendingMessages.map((message) => <article className="chat-pending-message" key={message.id}>
+          <div className="chat-message-meta"><strong>{message.user.name}</strong><time dateTime={message.createdAt}>{formatMessageTime(message.createdAt)}</time></div>
+          <p>{message.text}</p>
+          <div className="chat-moderation-actions">
+            <button type="button" disabled={moderationBusyId !== null} onClick={() => void moderateMessage(message.id, 'approve')}>{moderationBusyId === message.id ? 'Saving…' : 'Approve'}</button>
+            <button type="button" className="chat-reject-button" disabled={moderationBusyId !== null} onClick={() => void moderateMessage(message.id, 'reject')}>{moderationBusyId === message.id ? 'Saving…' : 'Reject'}</button>
+          </div>
+        </article>)}
+        {moderationHasOlder && <button className="chat-load-older" type="button" disabled={moderationLoading} onClick={() => void loadOlderPending()}>{moderationLoading ? 'Loading…' : 'Load older pending messages'}</button>}
+        {moderationError && <p className="chat-error" role="alert">{moderationError} <button type="button" onClick={() => setModerationRefresh((value) => value + 1)}>Retry</button></p>}
+        {moderationSuccess && <p className="chat-success" role="status">{moderationSuccess}</p>}
+      </section> : <details className="chat-auth">
         <summary><LockKeyhole size={14} aria-hidden="true" /> Sign in to join the chat</summary>
         <div className="auth-mode-switch" role="group" aria-label="Chat account action">
           <button type="button" aria-pressed={authMode === 'login'} onClick={() => { setAuthMode('login'); setAuthError('') }}>Sign in</button>
@@ -198,7 +296,7 @@ export function ChatPanel({ matchId, status = 'disconnected', syncVersion = 0, s
       {authError && <p className="chat-error" role="alert">{authError}</p>}
       {sendError && <p className="chat-error" role="alert">{sendError}</p>}
       {sendSuccess && <p className="chat-success" role="status">{sendSuccess}</p>}
-      {authSession?.user?.role === 'fan' && <button className="chat-signout" type="button" onClick={() => { clearAuthSession(); setAuthSession(null) }}>Sign out</button>}
+      {['fan', 'admin'].includes(authSession?.user?.role) && <button className="chat-signout" type="button" onClick={() => { clearAuthSession(); setAuthSession(null) }}>Sign out</button>}
     </section>
   )
 }

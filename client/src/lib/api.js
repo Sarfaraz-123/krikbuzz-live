@@ -1,9 +1,10 @@
 export class ApiError extends Error {
-  constructor(message, { status = 0, code = 'request_failed', cause } = {}) {
+  constructor(message, { status = 0, code = 'request_failed', cause, retryAfterSeconds = null } = {}) {
     super(message, { cause })
     this.name = 'ApiError'
     this.status = status
     this.code = code
+    this.retryAfterSeconds = retryAfterSeconds
   }
 }
 
@@ -99,7 +100,11 @@ export function createApiClient({
 
     if (!response.ok) {
       const message = typeof body?.error === 'string' ? body.error : `Request failed with HTTP ${response.status}.`
-      throw new ApiError(message, { status: response.status, code: body?.code ?? 'http_error' })
+      const retryAfterValue = response.headers?.get?.('retry-after')
+      const retryAfterSeconds = retryAfterValue === null || retryAfterValue === undefined
+        ? null
+        : Number.isFinite(Number(retryAfterValue)) ? Math.max(1, Number(retryAfterValue)) : null
+      throw new ApiError(message, { status: response.status, code: body?.code ?? 'http_error', retryAfterSeconds })
     }
     return body
   }
@@ -133,6 +138,7 @@ export function createApiClient({
     return Boolean(value && Number.isSafeInteger(value.id) && value.id > 0 && value.matchId === matchId &&
       typeof value.text === 'string' && value.text.length > 0 && value.text.length <= 500 &&
       typeof value.createdAt === 'string' && Number.isFinite(Date.parse(value.createdAt)) &&
+      ['pending', 'approved', 'rejected'].includes(value.moderationStatus) &&
       Number.isSafeInteger(value.user?.id) && typeof value.user.name === 'string')
   }
 
@@ -212,6 +218,7 @@ export function createApiClient({
       if (afterId !== undefined) query.set('afterId', String(afterId))
       const body = await request(`/api/matches/${encodeURIComponent(id)}/chat?${query}`, { signal })
       requireShape(body?.matchId === id && Array.isArray(body.messages) && body.messages.every((message) => isChatMessage(message, id)) &&
+        body.messages.every((message) => message.moderationStatus === 'approved') &&
         typeof body.hasMore === 'boolean' && (body.nextBeforeId === null || Number.isSafeInteger(body.nextBeforeId)) &&
         (body.nextAfterId === null || Number.isSafeInteger(body.nextAfterId)), 'The chat history response is malformed.')
       for (let index = 1; index < body.messages.length; index += 1) {
@@ -225,6 +232,35 @@ export function createApiClient({
         ...options, method: 'POST', token, body: { text },
       })
       requireShape(isChatMessage(body?.message, id), 'The sent chat message response is malformed.')
+      return body.message
+    },
+    async getPendingChatMessages(id, token, { limit = 50, beforeId, signal } = {}) {
+      if (typeof token !== 'string' || !token) throw new TypeError('A bearer token is required to review chat messages')
+      if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100 || (beforeId !== undefined && (!Number.isSafeInteger(beforeId) || beforeId < 1))) {
+        throw new TypeError('Moderation pagination parameters are invalid')
+      }
+      const query = new URLSearchParams({ limit: String(limit) })
+      if (beforeId !== undefined) query.set('beforeId', String(beforeId))
+      const body = await request(`/api/matches/${encodeURIComponent(id)}/chat/moderation?${query}`, { token, signal })
+      requireShape(body?.matchId === id && Array.isArray(body.messages) && body.messages.every((message) =>
+        isChatMessage(message, id) && message.moderationStatus === 'pending') && typeof body.hasMore === 'boolean' &&
+        (body.nextBeforeId === null || Number.isSafeInteger(body.nextBeforeId)), 'The pending chat response is malformed.')
+      for (let index = 1; index < body.messages.length; index += 1) {
+        requireShape(body.messages[index - 1].id < body.messages[index].id, 'Pending chat messages must be strictly ordered.')
+      }
+      return body
+    },
+    async moderateChatMessage(id, messageId, action, token, options = {}) {
+      if (typeof token !== 'string' || !token) throw new TypeError('A bearer token is required to moderate chat')
+      if (!Number.isSafeInteger(messageId) || messageId < 1 || !['approve', 'reject'].includes(action)) {
+        throw new TypeError('Chat moderation request is invalid')
+      }
+      const body = await request(`/api/matches/${encodeURIComponent(id)}/chat/${messageId}/moderation`, {
+        ...options, method: 'PATCH', token, body: { action },
+      })
+      const expected = action === 'approve' ? 'approved' : 'rejected'
+      requireShape(isChatMessage(body?.message, id) && body.message.id === messageId && body.message.moderationStatus === expected,
+        'The moderation response is malformed.')
       return body.message
     },
   }

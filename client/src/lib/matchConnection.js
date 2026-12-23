@@ -253,8 +253,10 @@ export class MatchConnection {
 
     if (frame.type === 'chat_message') {
       const message = frame.message
+      if (message?.moderationStatus === 'pending' || message?.moderationStatus === 'rejected') return
       if (frame.matchId !== this.matchId || message?.matchId !== this.matchId || !validCursor(message?.id) || message.id < 1 ||
         typeof message.text !== 'string' || message.text.length < 1 || message.text.length > 500 ||
+        message.moderationStatus !== 'approved' ||
         !validCursor(message.user?.id) || typeof message.user?.name !== 'string' ||
         typeof message.createdAt !== 'string' || !Number.isFinite(Date.parse(message.createdAt))) {
         throw new Error('Chat update did not match this match connection')

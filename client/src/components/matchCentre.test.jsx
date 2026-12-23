@@ -58,6 +58,24 @@ describe('match-centre presentation', () => {
     expect(html).toContain('Loading chat')
   })
 
+  it('shows the admin moderation queue for a signed-in admin instead of fan compose controls', () => {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: { getItem: () => JSON.stringify({ token: 'test-token', user: { id: 8, name: 'Admin', role: 'admin' } }) },
+    })
+    try {
+      const html = render(<ChatPanel matchId="demo" status="connected" />)
+      expect(html).toContain('Pending messages')
+      expect(html).toContain('Loading pending messages…')
+      expect(html).not.toContain('Your message')
+      expect(html).not.toContain('Sign in to join the chat')
+    } finally {
+      if (previous) Object.defineProperty(globalThis, 'localStorage', previous)
+      else delete globalThis.localStorage
+    }
+  })
+
   it('renders a persisted match card with live status and a match-specific link', () => {
     const html = render(<MemoryRouter><MatchCard match={demoMatch} /></MemoryRouter>)
     expect(html).toContain('Cycle 1')

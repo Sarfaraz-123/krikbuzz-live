@@ -7,7 +7,7 @@ import { createRequestId, logDiagnostic, measureDatabaseOperation, monotonicNow,
 import { applyDelivery } from './scoring.js'
 import { createInningsState } from './state.js'
 
-const DEFAULT_DELIVERY_INTERVAL_MS = 2_500
+const DEFAULT_DELIVERY_INTERVAL_MS = 2_000
 const MIN_DELIVERY_INTERVAL_MS = 500
 const MAX_DELIVERY_INTERVAL_MS = 3_000
 const DEFAULT_MATCH_INTERVAL_MS = 500

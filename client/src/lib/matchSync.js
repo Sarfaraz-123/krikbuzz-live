@@ -141,6 +141,8 @@ export class MatchSyncSession {
       error: null,
       historyError: null,
       historyLoading: false,
+      syncVersion: 0,
+      leaderboardUpdate: null,
     }
   }
 
@@ -243,12 +245,16 @@ export class MatchSyncSession {
 
   onFrame(frame, epoch) {
     if (!this.isCurrent(epoch)) return
+    if (frame.type === 'leaderboard_update' && frame.matchId === this.matchId) {
+      this.publish({ leaderboardUpdate: frame })
+    }
     if (frame.type === 'error') {
       const error = new Error(frame.message || 'The live connection reported an error.')
       error.code = frame.code
       this.publish({ error })
     }
     if (frame.type === 'sync_complete') {
+      this.publish({ syncVersion: this.state.syncVersion + 1 })
       void this.refreshSnapshots().catch((error) => {
         if (this.isCurrent(epoch) && error?.name !== 'AbortError') this.publish({ error })
       })

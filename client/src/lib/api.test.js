@@ -67,6 +67,30 @@ describe('frontend API client', () => {
     await expect(unavailable.getMatches()).rejects.toMatchObject({ code: 'backend_unavailable' })
   })
 
+  it('uses bearer authentication for predictions and validates history and leaderboard responses', async () => {
+    const prediction = {
+      id: 41, innings: 1, cycle: 3, over: 4, bucket: '6-10', status: 'settled',
+      actual: { runs: 7, bucket: '6-10' }, points: 10,
+      createdAt: new Date(1_700_000_000_000).toISOString(), settledAt: new Date(1_700_000_001_000).toISOString(),
+    }
+    const entry = { rank: 1, user: { id: 7, name: 'Fan' }, points: 10, predictions: 1 }
+    const fetchImpl = vi.fn()
+      .mockResolvedValueOnce(response({ token: 'jwt-test', user: { id: 7, name: 'Fan', role: 'fan' } }))
+      .mockResolvedValueOnce(response({ prediction: { id: 42, innings: 1, over: 4, bucket: '6-10', points: 0, settled: false } }, { status: 201 }))
+      .mockResolvedValueOnce(response({ predictions: [prediction] }))
+      .mockResolvedValueOnce(response({ matchId: 'demo', leaderboard: [entry] }))
+    const client = createApiClient({ fetchImpl })
+    const auth = await client.login({ email: 'fan@example.com', password: 'password' })
+    await expect(client.submitPrediction('demo', { innings: 1, over: 4, bucket: '6-10' }, auth.token)).resolves.toMatchObject({ id: 42, settled: false })
+    await expect(client.getPredictions('demo', auth.token)).resolves.toEqual([prediction])
+    await expect(client.getLeaderboard('demo')).resolves.toEqual([entry])
+    expect(fetchImpl.mock.calls.map(([url]) => url)).toEqual([
+      '/api/auth/login', '/api/matches/demo/predictions', '/api/matches/demo/predictions', '/api/matches/demo/leaderboard',
+    ])
+    expect(fetchImpl.mock.calls[1][1].headers.Authorization).toBe('Bearer jwt-test')
+    expect(fetchImpl.mock.calls[1][1].body).toBe(JSON.stringify({ innings: 1, over: 4, bucket: '6-10' }))
+  })
+
   it('builds same-origin development and HTTPS production socket URLs without secrets', () => {
     expect(createWebSocketUrl({ matchId: 'demo', since: 8, location: { origin: 'http://localhost:5173' }, baseUrl: '' }))
       .toBe('ws://localhost:5173/ws?matchId=demo&since=8')

@@ -7,6 +7,7 @@ import { MatchCard } from './MatchCard.jsx'
 import { BattingTable, BowlingTable, Scorecard } from './ScorecardTables.jsx'
 import { Scoreboard } from './Scoreboard.jsx'
 import { MessagePanel } from './StatusIndicator.jsx'
+import { PredictionPanel } from './PredictionPanel.jsx'
 import { ballHistoryFixture, matchDetailFixtures, matchListFixture, scorecardFixtures } from '../data/fixtures.js'
 import { MatchDetailView } from '../pages/MatchDetailPage.jsx'
 import { MatchesPage } from '../pages/MatchesPage.jsx'
@@ -21,6 +22,26 @@ function render(element) {
 }
 
 describe('match-centre presentation', () => {
+  it('renders next-over prediction choices, account entry, history, and leaderboard states', () => {
+    const match = { ...demoMatch, status: 'live', currentCycle: 1, scoreboard: { ...demoMatch.scoreboard, number: 1, status: 'live', legalBalls: 0 } }
+    const html = render(<PredictionPanel match={match} scorecard={demoScorecard} />)
+    expect(html).toContain('Next-over prediction')
+    expect(html).toContain('1st innings · Over 1')
+    expect(html).toContain('0-5')
+    expect(html).toContain('6-10')
+    expect(html).toContain('11+')
+    expect(html).toContain('Sign in or create a fan account')
+    expect(html).toContain('Leaderboard')
+  })
+
+  it('moves prediction eligibility past an over that has started on an illegal ball', () => {
+    const match = { ...demoMatch, status: 'live', currentCycle: 1, scoreboard: { ...demoMatch.scoreboard, number: 1, status: 'live', legalBalls: 0 } }
+    const wide = { cycle: 1, innings: 1, over: 1, extraType: 'wide' }
+    const html = render(<PredictionPanel match={match} scorecard={demoScorecard} balls={[wide]} />)
+    expect(html).toContain('1st innings · Over 2')
+    expect(html).toContain('Over 1 has started')
+  })
+
   it('renders a persisted match card with live status and a match-specific link', () => {
     const html = render(<MemoryRouter><MatchCard match={demoMatch} /></MemoryRouter>)
     expect(html).toContain('Cycle 1')

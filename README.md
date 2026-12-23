@@ -6,7 +6,7 @@ Krikbuzz Live is a cricket match centre project for **India AI Open 2026, Round 
 
 The project objective is to give fans one place to follow a cricket match as it happens: a current score, ball-by-ball updates, predictions, fan chat, and answers grounded in stored match data. The intended demo match ID is `demo`.
 
-The current implementation covers match listing, live score synchronization, scorecards, recent delivery history, reconnect recovery, local backend load verification, and next-over predictions with persisted history, settlement, match-scoped rankings, and live rank notifications. Chat, moderation, AI features, and deployment remain planned.
+The current implementation covers match listing, live score synchronization, scorecards, recent delivery history, reconnect recovery, local backend load verification, and next-over predictions with persisted history, settlement, match-scoped rankings, and live rank notifications. The frontend now includes fan sign-in/sign-up, prediction submission, prediction history, and a live leaderboard. Chat, moderation, AI features, and deployment remain planned.
 
 ## Contents
 
@@ -21,7 +21,7 @@ The hackathon brief asks for a mobile-first cricket experience that fans can kee
 | Status | What is present |
 | --- | --- |
 | Implemented | Backend health, auth, match reads and scorecards; same-server WebSocket broadcasting and ordered replay; persisted match results and automatic cycle transition; API-backed match listing and detail; sequence-aware score, scorecard, and delivery-feed synchronization; reconnect recovery; responsive Midnight Teal UI with compact traditional scorecard tables and innings/cycle summaries. |
-| Automated checks | Frontend: 66 tests across 5 files. Backend: 82 tests across 8 files. Client lint and production build pass. Frontend network tests use controlled transports; backend unit/API tests mock Prisma. Separate local load scripts exercise the running Supabase-backed service. |
+| Automated checks | Frontend: 71 tests across 5 files. Backend: 93 tests across 9 files. Client lint and production build pass. Frontend network tests use controlled transports; backend unit/API tests mock Prisma. The opt-in prediction verification uses temporary records in the configured database. |
 | Backend stability | The final 375-request local REST run passed. A 50-client, 20-delivery WebSocket run preserved every event, but its p95 generation-to-receipt latency exceeded one second. After a `P2028`/`ENETUNREACH` interruption, persisted-state recovery and replay continuity were verified after reloading the existing watched child. |
 | Phase 2.6 status | Remains open: sustained simulator operation and the one-second 50-client delivery target are not established. Public-network latency and browser checks across all requested viewports remain unverified. |
 | Fixtures | Contract-shaped examples remain under `client/src/data/fixtures.js` for tests. The normal app does not fall back to fixtures when the backend is unavailable. |
@@ -108,7 +108,7 @@ The simulator publishes to `ballBus` only after its Prisma transaction resolves.
 
 ### Frontend synchronization boundary
 
-The client has `/matches` and `/matches/:id`. `MatchCard`, `Scoreboard`, `Scorecard`, `DeliveryFeed`, and status panels render API-backed data. Shared tokens in `src/index.css` define the Midnight Teal palette: navbar and scoreboard `#102D32`, accent `#0D9488`, active controls `#0F766E`, page `#F1F5F4`, cards `#FFFFFF`, and scoreboard inner surfaces `#1C4146`. Cricket delivery markers and live/completed/connection statuses retain distinct semantic colours. Match detail keeps the scoreboard above mobile Live, Scorecard, and Commentary tabs; tab selection changes panel visibility while the parent synchronization session and panel state remain mounted. Below 1024px the detail panels use one column; wider layouts use a 60/40 scorecard/commentary arrangement. The Live panel shows the active over, its runs, and three recent deliveries. Commentary initially shows 15 deliveries and reveals more retained history without technical sequence counters in the heading. `src/data/fixtures.js` mirrors backend response contracts for automated tests; its completed `demo-classic` example is not a seeded database match and is never used as a runtime fallback.
+The client has `/matches` and `/matches/:id`. `MatchCard`, `Scoreboard`, `Scorecard`, `DeliveryFeed`, status panels, and the prediction panel render API-backed data. Authenticated fans can sign up or sign in, select one of the three next-over buckets, submit once for an eligible over, review their persisted predictions, and see match-scoped rankings. `leaderboard_update` frames refresh the displayed rankings without advancing the ball sequence cursor; prediction history and rankings are refreshed after synchronization and relevant cycle/innings changes. Shared tokens in `src/index.css` define the Midnight Teal palette: navbar and scoreboard `#102D32`, accent `#0D9488`, active controls `#0F766E`, page `#F1F5F4`, cards `#FFFFFF`, and scoreboard inner surfaces `#1C4146`. Cricket delivery markers and live/completed/connection statuses retain distinct semantic colours. Match detail keeps the scoreboard above mobile Live, Scorecard, and Commentary tabs; tab selection changes panel visibility while the parent synchronization session and panel state remain mounted. Below 1024px the detail panels use one column; wider layouts use a 60/40 scorecard/commentary arrangement. The Live panel shows the active over, its runs, and three recent deliveries. Commentary initially shows 15 deliveries and reveals more retained history without technical sequence counters in the heading. `src/data/fixtures.js` mirrors backend response contracts for automated tests; its completed `demo-classic` example is not a seeded database match and is never used as a runtime fallback.
 
 The batting table uses Batter, R, B, 4s, 6s, and SR columns, with supported `Out`/`Not out` text under the player name, authoritative total, and run rate. Total extras are derived from innings runs minus all batting runs. The current response does not include an extras breakdown, maidens, or reliable did-not-bat participation; the UI omits those unsupported details. Fall of wickets is also omitted because the client retains only a bounded 50-delivery history and cannot claim a complete list. Bowling columns are Bowler, O, R, W, and ECO.
 
@@ -151,6 +151,7 @@ Initial detail and scorecard requests may represent different commits. The clien
 │       │   ├── DeliveryFeed.jsx
 │       │   ├── DeliveryIndicator.jsx
 │       │   ├── MatchCard.jsx
+│       │   ├── PredictionPanel.jsx
 │       │   ├── Scoreboard.jsx
 │       │   ├── ScorecardTables.jsx
 │       │   ├── StatusIndicator.jsx
@@ -439,7 +440,7 @@ From the repository root, run the client checks:
 
 Install backend dependencies before running the client tests; the client test script reuses `server/node_modules/vitest` rather than adding a second Vitest dependency.
 
-The current frontend suite passes **67 tests across 5 files**; the backend suite passes **93 tests across 9 files**. Frontend requests use controlled mocks and most backend unit/API tests mock Prisma; the opt-in prediction verification additionally exercised the live configured database using temporary records. These suites do not replace broader live database or multi-client checks. Oxlint and the Vite production build pass.
+The current frontend suite passes **71 tests across 5 files**; the backend suite passes **93 tests across 9 files**. Frontend API and WebSocket tests use controlled mocks and most backend unit/API tests mock Prisma; the opt-in prediction verification additionally exercised the live configured database using temporary records. The new prediction UI has automated contract and rendering coverage, but has not yet had a browser-based end-to-end pass against the live backend. These suites do not replace broader live database or multi-client checks. Oxlint and the Vite production build pass.
 
 ### Controlled backend stability verification
 
@@ -543,7 +544,7 @@ socket.onmessage = ({ data }) => {
 - The scorecard response contains dismissal counts but no dismissal type or reliable participation/did-not-bat flag. The UI shows `Out` for recorded dismissals and only shows `Not out` for a batter with faced balls and no recorded dismissal.
 - Total extras are derivable from the full scorecard aggregates, but the API has no extras breakdown or maidens. The UI does not derive fall of wickets from its bounded delivery feed.
 - `GET /api/matches` provides a current-cycle scoreboard, not both innings' full final scores. Completed match cards show the persisted result and link to the detail scorecard for both innings rather than deriving a missing score.
-- Prediction submission, history, settlement, leaderboard aggregation, and post-commit socket notification use the existing schema. `npm run verify:predictions-db` runs a controlled verification against the configured database using a temporary uniquely named match and users, then removes those rows. It verified concurrent duplicate prevention, over locking, settlement, history, tied ranking, and WebSocket publication. Prediction selection UI is not integrated. The schema also includes message models, but chat APIs and business logic are not implemented.
+- Prediction submission, history, settlement, leaderboard aggregation, and post-commit socket notification use the existing schema. `npm run verify:predictions-db` runs a controlled verification against the configured database using a temporary uniquely named match and users, then removes those rows. It verified concurrent duplicate prevention, over locking, settlement, history, tied ranking, and WebSocket publication. The prediction frontend is integrated and automatically uses the signed-in fan token for protected requests; browser end-to-end verification against the live backend remains outstanding. The schema also includes message models, but chat APIs and business logic are not implemented.
 - The owner-reported manual checks cover live scores, scorecards, reconnect replay, innings transition, completed match result, cycle restart, outage recovery, and responsive layout. The current UI redesign still needs browser verification at the listed viewport widths; no browser pass is claimed here.
 - The prior concurrent REST failures were followed by instrumented P2028 transaction-acquisition failures. Single-statement read paths and shorter simulator transactions were implemented; the latest 375-request local run had no failures. This does not establish long-run or deployed stability.
 - One earlier post-adjustment match transition measured below three seconds. The fresh final window recorded a 5,601 ms active-play gap with `P2028` followed by `ENETUNREACH`; persisted-state progress resumed after reloading the existing watched child. Sustained cadence is not established, and the 50-client p95 exceeded one second.
@@ -555,10 +556,9 @@ socket.onmessage = ({ data }) => {
 ## Upcoming development roadmap
 
 1. Browser-check the current layouts and lifecycle timeline at 320, 360, 390, 430, 768, 1024, 1280, and 1440px; repeat simulator transition cadence checks over a longer run.
-2. Integrate prediction selection, history, and leaderboard views into the frontend.
-3. Add match chat, rate limiting, and moderation.
-4. Integrate grounded AI commentary and Ask the Match using stored match data; keep AI work off the scoring path.
-5. Add durable database integration tests and repeat multi-client realtime/load checks in the deployment environment.
+2. Add match chat, rate limiting, and moderation.
+3. Integrate grounded AI commentary and Ask the Match using stored match data; keep AI work off the scoring path.
+4. Add durable database integration tests and repeat multi-client realtime/load checks in the deployment environment.
 
 ## Phase 2.6 manual end-to-end checklist
 

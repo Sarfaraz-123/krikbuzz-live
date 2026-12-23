@@ -69,12 +69,16 @@ export function createApiClient({
   if (typeof fetchImpl !== 'function') throw new TypeError('Fetch API is required')
   const root = trimTrailingSlash(baseUrl)
 
-  async function request(path, { signal } = {}) {
+  async function request(path, { signal, method = 'GET', token, body: requestBody } = {}) {
     let response
     try {
+      const headers = { Accept: 'application/json' }
+      if (requestBody !== undefined) headers['Content-Type'] = 'application/json'
+      if (token) headers.Authorization = `Bearer ${token}`
       response = await fetchImpl(`${root}${path}`, {
-        method: 'GET',
-        headers: { Accept: 'application/json' },
+        method,
+        headers,
+        ...(requestBody === undefined ? {} : { body: JSON.stringify(requestBody) }),
         signal,
       })
     } catch (error) {
@@ -104,7 +108,38 @@ export function createApiClient({
     if (!condition) throw new ApiError(message, { code: 'invalid_response' })
   }
 
+  function isAuthResult(value) {
+    return Boolean(value && typeof value.token === 'string' && value.token.length > 0 &&
+      Number.isSafeInteger(value.user?.id) && typeof value.user.name === 'string' &&
+      (value.user.role === 'fan' || value.user.role === 'admin'))
+  }
+
+  function isPrediction(value) {
+    return Boolean(value && Number.isSafeInteger(value.id) && Number.isSafeInteger(value.innings) &&
+      Number.isSafeInteger(value.cycle) && Number.isSafeInteger(value.over) &&
+      ['0-5', '6-10', '11+'].includes(value.bucket) && ['pending', 'settled'].includes(value.status) &&
+      Number.isSafeInteger(value.points) &&
+      (value.actual === null || (value.actual && Number.isSafeInteger(value.actual.runs) && ['0-5', '6-10', '11+'].includes(value.actual.bucket))) &&
+      typeof value.createdAt === 'string' && (value.settledAt === null || typeof value.settledAt === 'string'))
+  }
+
+  function isLeaderboardRow(value) {
+    return Boolean(value && Number.isSafeInteger(value.rank) && Number.isSafeInteger(value.user?.id) &&
+      typeof value.user.name === 'string' && Number.isSafeInteger(value.points) &&
+      Number.isSafeInteger(value.predictions))
+  }
+
   return {
+    async login(credentials, options) {
+      const body = await request('/api/auth/login', { ...options, method: 'POST', body: credentials })
+      requireShape(isAuthResult(body), 'The login response is malformed.')
+      return body
+    },
+    async signup(credentials, options) {
+      const body = await request('/api/auth/signup', { ...options, method: 'POST', body: credentials })
+      requireShape(isAuthResult(body), 'The sign-up response is malformed.')
+      return body
+    },
     async health(options) {
       const body = await request('/api/health', options)
       requireShape(body?.status === 'ok', 'The health endpoint returned an unexpected response.')
@@ -138,6 +173,28 @@ export function createApiClient({
         }
       }
       return body.balls
+    },
+    async submitPrediction(id, prediction, token, options = {}) {
+      if (typeof token !== 'string' || !token) throw new TypeError('A bearer token is required to submit a prediction')
+      const body = await request(`/api/matches/${encodeURIComponent(id)}/predictions`, {
+        ...options, method: 'POST', token, body: prediction,
+      })
+      requireShape(body?.prediction && Number.isSafeInteger(body.prediction.id) &&
+        body.prediction.innings === prediction.innings && body.prediction.over === prediction.over &&
+        body.prediction.bucket === prediction.bucket && Number.isSafeInteger(body.prediction.points) &&
+        typeof body.prediction.settled === 'boolean', 'The prediction submission response is malformed.')
+      return body.prediction
+    },
+    async getPredictions(id, token, options) {
+      if (typeof token !== 'string' || !token) throw new TypeError('A bearer token is required to read prediction history')
+      const body = await request(`/api/matches/${encodeURIComponent(id)}/predictions`, { ...options, token })
+      requireShape(Array.isArray(body?.predictions) && body.predictions.every(isPrediction), 'The prediction history response is malformed.')
+      return body.predictions
+    },
+    async getLeaderboard(id, options) {
+      const body = await request(`/api/matches/${encodeURIComponent(id)}/leaderboard`, options)
+      requireShape(body?.matchId === id && Array.isArray(body.leaderboard) && body.leaderboard.every(isLeaderboardRow), 'The leaderboard response is malformed.')
+      return body.leaderboard
     },
   }
 }

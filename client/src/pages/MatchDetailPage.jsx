@@ -5,6 +5,7 @@ import { CurrentOver, DeliveryFeed } from '../components/DeliveryFeed.jsx'
 import { Scorecard } from '../components/ScorecardTables.jsx'
 import { Scoreboard } from '../components/Scoreboard.jsx'
 import { MessagePanel } from '../components/StatusIndicator.jsx'
+import { PredictionPanel } from '../components/PredictionPanel.jsx'
 import { useMatchSync } from '../lib/useMatchSync.js'
 
 function RetryButton({ onRetry }) {
@@ -21,7 +22,7 @@ function MatchDetailSkeleton() {
   )
 }
 
-export function MatchDetailView({ match, scorecard, balls = [], status, error, historyError, historyLoading, onRetry, onRetryHistory }) {
+export function MatchDetailView({ match, scorecard, balls = [], status, error, historyError, historyLoading, syncVersion = 0, leaderboardUpdate = null, onRetry, onRetryHistory }) {
   const [activeView, setActiveView] = useState('live')
   if (!match || !scorecard) {
     const missing = error?.status === 404
@@ -74,6 +75,7 @@ export function MatchDetailView({ match, scorecard, balls = [], status, error, h
       <div className="detail-columns">
         <section className="view-panel live-panel" id="match-panel-live" data-active={activeView === 'live'} aria-label="Live match view">
           <CurrentOver balls={balls} match={match} onViewCommentary={() => setActiveView('commentary')} />
+          <PredictionPanel match={match} scorecard={scorecard} balls={balls} syncVersion={syncVersion} leaderboardUpdate={leaderboardUpdate} />
         </section>
         <section className="view-panel scorecard-panel" id="match-panel-scorecard" data-active={activeView === 'scorecard'} aria-label="Scorecard view">
           <Scorecard scorecard={scorecard} />

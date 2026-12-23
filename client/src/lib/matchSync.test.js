@@ -313,6 +313,23 @@ describe('match REST and WebSocket synchronization', () => {
     harness.session.stop()
   })
 
+  it('exposes leaderboard frames and refreshes prediction consumers after WebSocket synchronization', async () => {
+    const harness = createHarness()
+    harness.session.start()
+    await waitFor(() => harness.connections.length === 1)
+    const connection = harness.connections[0]
+    connection.frame({ type: 'sync_complete', matchId: 'demo', lastSeq: 10 })
+    expect(harness.session.getSnapshot().syncVersion).toBe(1)
+    const update = {
+      type: 'leaderboard_update', matchId: 'demo', lastSeq: 12,
+      leaderboard: [{ rank: 1, user: { id: 7, name: 'Fan' }, points: 10, predictions: 1 }],
+    }
+    connection.frame(update)
+    expect(harness.session.getSnapshot().leaderboardUpdate).toEqual(update)
+    expect(harness.session.getSnapshot().streamCursor).toBe(10)
+    harness.session.stop()
+  })
+
   it('refreshes and exposes the completed result on the terminal live delivery', async () => {
     const harness = createHarness({ match: makeMatch(10, { runs: 19 }), scorecard: makeScorecard(10, { runs: 19 }) })
     harness.session.start()

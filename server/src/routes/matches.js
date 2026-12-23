@@ -4,11 +4,17 @@ import { asyncHandler, HttpError } from '../errors.js'
 import { readMatchInterval, startSimulator } from '../simulator/runner.js'
 import { serializeBallEvent } from '../services/ballEvent.js'
 import { parseSequence } from '../services/sequence.js'
+import { measureDatabaseOperation, runMeasuredTransaction } from '../diagnostics.js'
 
 const teamSelection = { id: true, name: true, code: true }
 
-function readSnapshot(prismaProvider, callback) {
-  return prismaProvider().$transaction(callback, { isolationLevel: 'RepeatableRead' })
+function readSnapshot(prismaProvider, callback, { operation, requestId, matchId = null }) {
+  return runMeasuredTransaction(prismaProvider(), callback, {
+    operation,
+    requestId,
+    matchId,
+    options: { isolationLevel: 'RepeatableRead' },
+  })
 }
 
 function oversFromLegalBalls(legalBalls) {
@@ -157,55 +163,94 @@ function createBowlingRows(players, balls) {
 export function createMatchRouter({ prismaProvider, simulatorStarter = startSimulator }) {
   const router = Router()
 
-  router.get('/', asyncHandler(async (_req, res) => {
-    const matches = await readSnapshot(prismaProvider, (tx) => tx.match.findMany({
-      orderBy: [{ updatedAt: 'desc' }, { id: 'asc' }],
-      include: {
-        teamA: { select: teamSelection },
-        teamB: { select: teamSelection },
-        innings: {
-          orderBy: [{ cycle: 'desc' }, { number: 'desc' }],
-          take: 2,
-          include: { battingTeam: { select: teamSelection } },
-        },
-      },
+  router.get('/', asyncHandler(async (req, res) => {
+    // A single statement gives this public listing a consistent PostgreSQL
+    // snapshot without holding an interactive transaction across relation reads.
+    const matches = await measureDatabaseOperation(() => prismaProvider().$queryRaw`
+      SELECT m."id", m."teamAId", m."teamBId", m."status", m."currentCycle", m."lastSeq", m."createdAt", m."updatedAt",
+             jsonb_build_object('id', a."id", 'name', a."name", 'code', a."code") AS "teamA",
+             jsonb_build_object('id', b."id", 'name', b."name", 'code', b."code") AS "teamB",
+             COALESCE(jsonb_agg(jsonb_build_object(
+               'id', i."id", 'cycle', i."cycle", 'number', i."number",
+               'status', i."status", 'battingTeamId', i."battingTeamId",
+               'battingTeam', jsonb_build_object('id', batting."id", 'name', batting."name", 'code', batting."code"),
+               'runs', i."runs", 'wickets', i."wickets", 'legalBalls', i."legalBalls",
+               'target', i."target", 'result', i."result", 'completedAt', i."completedAt"
+             ) ORDER BY i."number" ASC) FILTER (WHERE i."id" IS NOT NULL), '[]'::jsonb) AS "innings"
+      FROM "Match" AS m
+      JOIN "Team" AS a ON a."id" = m."teamAId"
+      JOIN "Team" AS b ON b."id" = m."teamBId"
+      LEFT JOIN "Innings" AS i ON i."matchId" = m."id" AND i."cycle" = m."currentCycle"
+      LEFT JOIN "Team" AS batting ON batting."id" = i."battingTeamId"
+      GROUP BY m."id", a."id", b."id"
+      ORDER BY m."updatedAt" DESC, m."id" ASC
+    `, { operation: 'http.matches.list', requestId: req.diagnosticRequestId, step: 'single_snapshot_query' })
+    const shapedMatches = matches.map((match) => ({
+      ...match,
+      innings: match.innings.map((innings) => ({
+        ...innings,
+        completedAt: innings.completedAt ? new Date(innings.completedAt) : null,
+      })),
     }))
-    return res.json({ matches: matches.map((match) => formatMatch(match)) })
+    return res.json({ matches: shapedMatches.map((match) => formatMatch(match)) })
   }))
 
   router.get('/:id/scorecard', asyncHandler(async (req, res) => {
-    const result = await readSnapshot(prismaProvider, async (tx) => {
-      const match = await tx.match.findUnique({
-        where: { id: req.params.id },
-        include: {
-          teamA: { select: { ...teamSelection, players: { orderBy: { battingOrder: 'asc' } } } },
-          teamB: { select: { ...teamSelection, players: { orderBy: { battingOrder: 'asc' } } } },
-        },
-      })
-      if (!match) throw new HttpError(404, 'Match not found')
+    const rows = await measureDatabaseOperation(() => prismaProvider().$queryRaw`
+      WITH target_match AS (
+        SELECT "id", "teamAId", "teamBId", "status", "currentCycle", "lastSeq"
+        FROM "Match"
+        WHERE "id" = ${req.params.id}
+      ), team_data AS (
+        SELECT t."id", t."name", t."code",
+               COALESCE((
+                 SELECT jsonb_agg(jsonb_build_object(
+                   'id', p."id", 'name', p."name", 'battingOrder', p."battingOrder", 'isBowler', p."isBowler"
+                 ) ORDER BY p."battingOrder" ASC)
+                 FROM "Player" AS p WHERE p."teamId" = t."id"
+               ), '[]'::jsonb) AS "players"
+        FROM target_match AS m
+        JOIN "Team" AS t ON t."id" IN (m."teamAId", m."teamBId")
+      ), innings_data AS (
+        SELECT i."id", i."number", i."status", i."battingTeamId", i."runs", i."wickets",
+               i."legalBalls", i."target", i."result",
+               COALESCE((
+                 SELECT jsonb_agg(jsonb_build_object(
+                   'strikerId', ball."strikerId", 'bowlerId', ball."bowlerId", 'batRuns', ball."batRuns",
+                   'extras', ball."extras", 'extraType', ball."extraType", 'isLegal', ball."isLegal", 'isWicket', ball."isWicket"
+                 ) ORDER BY ball."seq" ASC)
+                 FROM "Ball" AS ball WHERE ball."inningsId" = i."id"
+               ), '[]'::jsonb) AS "balls"
+        FROM target_match AS m
+        JOIN "Innings" AS i ON i."matchId" = m."id" AND i."cycle" = m."currentCycle"
+      )
+      SELECT m."id" AS "matchId", m."teamAId", m."teamBId", m."status", m."currentCycle" AS "cycle", m."lastSeq",
+             (SELECT jsonb_agg(jsonb_build_object('id', t."id", 'name', t."name", 'code', t."code", 'players', t."players")
+                               ORDER BY CASE WHEN t."id" = m."teamAId" THEN 0 ELSE 1 END) FROM team_data AS t) AS "teams",
+             COALESCE((
+               SELECT jsonb_agg(jsonb_build_object(
+                 'id', i."id", 'number', i."number", 'status', i."status", 'battingTeamId', i."battingTeamId",
+                 'runs', i."runs", 'wickets', i."wickets", 'legalBalls', i."legalBalls", 'target', i."target",
+                 'result', i."result", 'balls', i."balls"
+               ) ORDER BY i."number" ASC)
+               FROM innings_data AS i
+             ), '[]'::jsonb) AS "innings"
+      FROM target_match AS m
+    `, { operation: 'http.matches.scorecard', requestId: req.diagnosticRequestId, matchId: req.params.id, step: 'single_snapshot_query' })
+    if (rows.length === 0) throw new HttpError(404, 'Match not found')
 
-      const innings = await tx.innings.findMany({
-        where: { matchId: match.id, cycle: match.currentCycle },
-        orderBy: { number: 'asc' },
-        include: {
-          battingTeam: { select: teamSelection },
-          balls: {
-            orderBy: { seq: 'asc' },
-          },
-        },
-      })
-
-      return { match, innings }
-    })
-
+    const result = rows[0]
+    const teamById = new Map(result.teams.map((team) => [team.id, team]))
+    const teamA = teamById.get(result.teamAId)
+    const teamB = teamById.get(result.teamBId)
     return res.json({
-      matchId: result.match.id,
-      status: result.match.status,
-      cycle: result.match.currentCycle,
-      lastSeq: result.match.lastSeq,
+      matchId: result.matchId,
+      status: result.status,
+      cycle: result.cycle,
+      lastSeq: result.lastSeq,
       innings: result.innings.map((innings) => {
-        const battingTeam = innings.battingTeamId === result.match.teamAId ? result.match.teamA : result.match.teamB
-        const bowlingTeam = innings.battingTeamId === result.match.teamAId ? result.match.teamB : result.match.teamA
+        const battingTeam = teamById.get(innings.battingTeamId)
+        const bowlingTeam = innings.battingTeamId === teamA.id ? teamB : teamA
         return {
           id: innings.id,
           number: innings.number,
@@ -228,57 +273,90 @@ export function createMatchRouter({ prismaProvider, simulatorStarter = startSimu
 
   router.get('/:id/balls', asyncHandler(async (req, res) => {
     const since = parseSince(req.query.since)
-    const balls = await readSnapshot(prismaProvider, async (tx) => {
-      const match = await tx.match.findUnique({
-        where: { id: req.params.id },
-        select: { id: true },
-      })
-      if (!match) throw new HttpError(404, 'Match not found')
-
-      return tx.ball.findMany({
-        where: { matchId: match.id, seq: { gt: since } },
-        orderBy: { seq: 'asc' },
-        include: {
-          innings: { select: { number: true } },
-          striker: { select: { id: true, name: true } },
-          nonStriker: { select: { id: true, name: true } },
-          bowler: { select: { id: true, name: true } },
-        },
-      })
-    })
-    return res.json({ balls: balls.map((ball) => serializeBallEvent(ball)) })
+    const rows = await measureDatabaseOperation(() => prismaProvider().$queryRaw`
+      SELECT true AS "matchExists", b."matchId", b."seq", b."cycle", i."number" AS "innings",
+             b."overNumber", b."ballNumber",
+             jsonb_build_object('id', striker."id", 'name', striker."name") AS "striker",
+             jsonb_build_object('id', non_striker."id", 'name', non_striker."name") AS "nonStriker",
+             jsonb_build_object('id', bowler."id", 'name', bowler."name") AS "bowler",
+             b."batRuns", b."extras", b."extraType", b."isLegal", b."isWicket",
+             b."inningsRuns", b."inningsWickets", b."legalBalls", b."createdAt"
+      FROM "Match" AS m
+      LEFT JOIN "Ball" AS b ON b."matchId" = m."id" AND b."seq" > ${since}
+      LEFT JOIN "Innings" AS i ON i."id" = b."inningsId"
+      LEFT JOIN "Player" AS striker ON striker."id" = b."strikerId"
+      LEFT JOIN "Player" AS non_striker ON non_striker."id" = b."nonStrikerId"
+      LEFT JOIN "Player" AS bowler ON bowler."id" = b."bowlerId"
+      WHERE m."id" = ${req.params.id}
+      ORDER BY b."seq" ASC
+    `, { operation: 'http.matches.balls', requestId: req.diagnosticRequestId, matchId: req.params.id, step: 'single_ordered_history_query' })
+    if (rows.length === 0) throw new HttpError(404, 'Match not found')
+    const balls = rows.filter((row) => row.seq !== null).map((row) => serializeBallEvent({
+      ...row,
+      innings: { number: row.innings },
+      overNumber: row.overNumber,
+      ballNumber: row.ballNumber,
+      createdAt: new Date(row.createdAt),
+    }))
+    return res.json({ balls })
   }))
 
   router.get('/:id', asyncHandler(async (req, res) => {
-    const result = await readSnapshot(prismaProvider, async (tx) => {
-      const match = await tx.match.findUnique({
-        where: { id: req.params.id },
-        include: {
-          teamA: { select: teamSelection },
-          teamB: { select: teamSelection },
-        },
-      })
-      if (!match) throw new HttpError(404, 'Match not found')
-      const innings = await tx.innings.findMany({
-        where: { matchId: match.id, cycle: { lte: match.currentCycle } },
-        orderBy: [{ cycle: 'desc' }, { number: 'desc' }],
-        take: 42,
-        include: { battingTeam: { select: teamSelection } },
-      })
-      const currentInnings = innings.filter((item) => item.cycle === match.currentCycle)
-      const previousByCycle = new Map()
-      for (const item of innings) {
-        if (item.cycle >= match.currentCycle) continue
-        const cycleInnings = previousByCycle.get(item.cycle) ?? []
-        cycleInnings.push(item)
-        previousByCycle.set(item.cycle, cycleInnings)
-      }
-      const recentCycleSummaries = [...previousByCycle.values()]
-        .map((cycleInnings) => formatCycleSummary(cycleInnings, match))
-        .filter(Boolean)
-        .sort((a, b) => b.cycle - a.cycle)
-      return { ...match, innings: currentInnings, recentCycleSummaries }
-    })
+    const rows = await measureDatabaseOperation(() => prismaProvider().$queryRaw`
+      WITH target_match AS (
+        SELECT "id", "teamAId", "teamBId", "currentCycle", "lastSeq", "status", "createdAt", "updatedAt"
+        FROM "Match"
+        WHERE "id" = ${req.params.id}
+      ), recent_innings AS (
+        SELECT i."id", i."cycle", i."number", i."status", i."battingTeamId", i."runs", i."wickets",
+               i."legalBalls", i."target", i."result", i."completedAt",
+               batting."id" AS "battingResolvedId", batting."name" AS "battingResolvedName",
+               batting."code" AS "battingResolvedCode"
+        FROM target_match AS m
+        JOIN "Innings" AS i ON i."matchId" = m."id" AND i."cycle" <= m."currentCycle"
+        JOIN "Team" AS batting ON batting."id" = i."battingTeamId"
+        ORDER BY i."cycle" DESC, i."number" DESC
+        LIMIT 42
+      )
+      SELECT m."id", m."teamAId", m."teamBId", m."currentCycle", m."lastSeq", m."status", m."createdAt", m."updatedAt",
+             jsonb_build_object('id', a."id", 'name', a."name", 'code', a."code") AS "teamA",
+             jsonb_build_object('id', b."id", 'name', b."name", 'code', b."code") AS "teamB",
+             COALESCE((
+               SELECT jsonb_agg(jsonb_build_object(
+                 'id', i."id", 'cycle', i."cycle", 'number', i."number", 'status', i."status",
+                 'battingTeamId', i."battingTeamId",
+                 'battingTeam', jsonb_build_object('id', i."battingResolvedId", 'name', i."battingResolvedName", 'code', i."battingResolvedCode"),
+                 'runs', i."runs", 'wickets', i."wickets", 'legalBalls', i."legalBalls",
+                 'target', i."target", 'result', i."result", 'completedAt', i."completedAt"
+               ) ORDER BY i."cycle" DESC, i."number" DESC)
+               FROM recent_innings AS i
+             ), '[]'::jsonb) AS "innings"
+      FROM target_match AS m
+      JOIN "Team" AS a ON a."id" = m."teamAId"
+      JOIN "Team" AS b ON b."id" = m."teamBId"
+    `, { operation: 'http.matches.detail', requestId: req.diagnosticRequestId, matchId: req.params.id, step: 'single_snapshot_query' })
+    if (rows.length === 0) throw new HttpError(404, 'Match not found')
+
+    const result = {
+      ...rows[0],
+      innings: rows[0].innings.map((innings) => ({
+        ...innings,
+        completedAt: innings.completedAt ? new Date(innings.completedAt) : null,
+      })),
+    }
+    const currentInnings = result.innings.filter((item) => item.cycle === result.currentCycle)
+    const previousByCycle = new Map()
+    for (const item of result.innings) {
+      if (item.cycle >= result.currentCycle) continue
+      const cycleInnings = previousByCycle.get(item.cycle) ?? []
+      cycleInnings.push(item)
+      previousByCycle.set(item.cycle, cycleInnings)
+    }
+    result.innings = currentInnings
+    result.recentCycleSummaries = [...previousByCycle.values()]
+      .map((cycleInnings) => formatCycleSummary(cycleInnings, result))
+      .filter(Boolean)
+      .sort((a, b) => b.cycle - a.cycle)
 
     return res.json(formatMatch(result, true))
   }))

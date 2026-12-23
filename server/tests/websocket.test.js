@@ -130,20 +130,25 @@ async function startHarness({
   matchStates = { demo: 0, other: 0 },
   ballRows = [],
   preflightLookup,
-  snapshotLookup,
   findBalls,
   subscribe,
   ...hubOptions
 } = {}) {
   const defaultLookup = async (id) => matchStates[id] === undefined ? null : { id, lastSeq: matchStates[id] }
   const lookupBeforeUpgrade = preflightLookup ?? defaultLookup
-  const lookupBoundary = snapshotLookup ?? defaultLookup
   const queryBalls = findBalls ?? (async ({ where, take }) => ballRows
     .filter((ball) => ball.matchId === where.matchId && ball.seq > where.seq.gt && ball.seq <= (where.seq.lte ?? Infinity))
     .sort((a, b) => a.seq - b.seq)
     .slice(0, take))
 
   const prismaProvider = () => ({
+    $queryRaw: async () => ballRows.map((ball) => ({
+      ...ball,
+      matchExists: true,
+      innings: typeof ball.innings === 'object' ? ball.innings.number : ball.innings,
+      overNumber: ball.overNumber,
+      ballNumber: ball.ballNumber,
+    })),
     match: { findUnique: ({ where }) => lookupBeforeUpgrade(where.id) },
     ball: { findMany: queryBalls },
     $transaction: (callback, _options) => callback({
@@ -287,25 +292,24 @@ describe('WebSocket replay and live delivery hub', () => {
     socket.close()
   })
 
-  it('buffers events published during the high-water lookup and deduplicates history overlap', async () => {
+  it('replays post-commit events published during the shared head lookup without duplicates', async () => {
     const boundaryStarted = deferred()
     const boundary = deferred()
     const history = [persistedBall('demo', 1), persistedBall('demo', 2)]
-    const { url, hub } = await startHarness({
+    const { url } = await startHarness({
       matchStates: { demo: 2 },
       ballRows: history,
-      snapshotLookup: async () => {
+      preflightLookup: async () => {
         boundaryStarted.resolve()
         return boundary.promise
       },
     })
     const socketPromise = connect(`${url}/ws?matchId=demo&since=0`)
     await boundaryStarted.promise
-    const socket = await socketPromise
-    await waitForClientCount(hub, 'demo', 1)
     publishBall(liveEvent('demo', 1))
     publishBall(liveEvent('demo', 2))
     boundary.resolve({ id: 'demo', lastSeq: 2 })
+    const socket = await socketPromise
     const ack = await nextMessage(socket)
     const messages = await collectUntilSync(socket)
 
@@ -315,8 +319,6 @@ describe('WebSocket replay and live delivery hub', () => {
   })
 
   it('captures an event committed between preflight validation and WebSocket registration', async () => {
-    const boundaryStarted = deferred()
-    const boundary = deferred()
     const history = [persistedBall('demo', 1)]
     let lookupCount = 0
     const { url } = await startHarness({
@@ -332,15 +334,8 @@ describe('WebSocket replay and live delivery hub', () => {
         }
         return { id, lastSeq: 1 }
       },
-      snapshotLookup: async () => {
-        boundaryStarted.resolve()
-        return boundary.promise
-      },
     })
-    const socketPromise = connect(`${url}/ws?matchId=demo&since=0`)
-    await boundaryStarted.promise
-    const socket = await socketPromise
-    boundary.resolve({ id: 'demo', lastSeq: 1 })
+    const socket = await connect(`${url}/ws?matchId=demo&since=0`)
     await nextMessage(socket)
     const messages = await collectUntilSync(socket)
 
@@ -402,24 +397,24 @@ describe('WebSocket replay and live delivery hub', () => {
     socket.close()
   })
 
-  it('does not emit duplicate events at the replay-to-live boundary', async () => {
+  it('does not emit duplicate events published at the replay boundary', async () => {
     const boundaryStarted = deferred()
     const boundary = deferred()
     const { url } = await startHarness({
       matchStates: { demo: 2 },
       ballRows: [persistedBall('demo', 1), persistedBall('demo', 2)],
-      snapshotLookup: async () => {
+      preflightLookup: async () => {
         boundaryStarted.resolve()
         return boundary.promise
       },
     })
     const socketPromise = connect(`${url}/ws?matchId=demo&since=0`)
     await boundaryStarted.promise
-    const socket = await socketPromise
     publishBall(liveEvent('demo', 1))
     publishBall(liveEvent('demo', 2))
     publishBall(liveEvent('demo', 3))
     boundary.resolve({ id: 'demo', lastSeq: 2 })
+    const socket = await socketPromise
     await nextMessage(socket)
     const messages = await collectUntilSync(socket)
 
@@ -510,26 +505,26 @@ describe('WebSocket replay and live delivery hub', () => {
   })
 
   it('bounds the per-client live buffer and closes an overflowing replay safely', async () => {
-    const boundaryStarted = deferred()
-    const boundary = deferred()
+    const pageStarted = deferred()
+    const page = deferred()
     const { url, hub } = await startHarness({
       matchStates: { demo: 1 },
-      snapshotLookup: async () => {
-        boundaryStarted.resolve()
-        return boundary.promise
+      findBalls: async () => {
+        pageStarted.resolve()
+        return page.promise
       },
       maxReplayBufferBytes: 32,
     })
-    const socketPromise = connect(`${url}/ws?matchId=demo&since=0`)
-    await boundaryStarted.promise
-    const socket = await socketPromise
+    const socket = await connect(`${url}/ws?matchId=demo&since=0`)
+    await expect(nextMessage(socket)).resolves.toMatchObject({ type: 'subscribed' })
+    await pageStarted.promise
     const errorPromise = nextMessage(socket)
     const closed = waitForClose(socket)
-    publishBall(liveEvent('demo', 1, { batsman: { id: 1, name: 'x'.repeat(100) } }))
+    publishBall(liveEvent('demo', 2, { batsman: { id: 1, name: 'x'.repeat(100) } }))
 
     await expect(errorPromise).resolves.toMatchObject({ type: 'error', code: 'replay_buffer_overflow' })
     expect(await closed).toBe(1013)
-    boundary.resolve({ id: 'demo', lastSeq: 1 })
+    page.resolve([persistedBall('demo', 1)])
     await waitForClientCount(hub, 'demo', 0)
   })
 

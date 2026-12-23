@@ -6,7 +6,7 @@ Krikbuzz Live is a cricket match centre project for **India AI Open 2026, Round 
 
 The project objective is to give fans one place to follow a cricket match as it happens: a current score, ball-by-ball updates, predictions, fan chat, and answers grounded in stored match data. The intended demo match ID is `demo`.
 
-The current implementation covers match listing, live score synchronization, scorecards, recent delivery history, and reconnect recovery. Predictions, chat, moderation, AI features, deployment, and production load verification remain planned.
+The current implementation covers match listing, live score synchronization, scorecards, recent delivery history, reconnect recovery, and local backend load verification. Predictions, chat, moderation, AI features, and deployment remain planned.
 
 ## Contents
 
@@ -21,11 +21,12 @@ The hackathon brief asks for a mobile-first cricket experience that fans can kee
 | Status | What is present |
 | --- | --- |
 | Implemented | Backend health, auth, match reads and scorecards; same-server WebSocket broadcasting and ordered replay; persisted match results and automatic cycle transition; API-backed match listing and detail; sequence-aware score, scorecard, and delivery-feed synchronization; reconnect recovery; responsive Midnight Teal UI with compact traditional scorecard tables and innings/cycle summaries. |
-| Automated checks | Frontend: 66 tests across 5 files. Backend: 71 tests across 6 files (previously run). Client lint and production build pass. Frontend network tests use controlled transports; backend Prisma data is mocked. These checks do not verify a full browser-to-Supabase session. |
-| Phase 2.6 status | UI redesign code and automated checks are in place, but this phase remains open until browser verification at the requested viewports and backend stability/load verification are completed. |
+| Automated checks | Frontend: 66 tests across 5 files. Backend: 82 tests across 8 files. Client lint and production build pass. Frontend network tests use controlled transports; backend unit/API tests mock Prisma. Separate local load scripts exercise the running Supabase-backed service. |
+| Backend stability | The final 375-request local REST run passed. A 50-client, 20-delivery WebSocket run preserved every event, but its p95 generation-to-receipt latency exceeded one second. After a `P2028`/`ENETUNREACH` interruption, persisted-state recovery and replay continuity were verified after reloading the existing watched child. |
+| Phase 2.6 status | Remains open: sustained simulator operation and the one-second 50-client delivery target are not established. Public-network latency and browser checks across all requested viewports remain unverified. |
 | Fixtures | Contract-shaped examples remain under `client/src/data/fixtures.js` for tests. The normal app does not fall back to fixtures when the backend is unavailable. |
 | Manual checks reported by the project owner | Before this UI pass, live score/scorecard updates, innings transition, chase metrics, match result, automatic cycle restart, WebSocket reconnect, missed-delivery replay, outage recovery, and mobile responsiveness were reported working locally. |
-| Not yet verified | The current redesign has not been visually verified across the requested viewports against a successful live match-detail load. Earlier headless Chrome captures showed intermittent generic HTTP 500 responses for detail and match-list requests. Long-running simulator uptime, production deployment, multi-instance delivery, real-network one-second delivery, and the hackathon’s 50-client load target have not been verified. |
+| Not yet verified | Automatic in-process recovery against a real database outage, long-running simulator uptime, repeated cycle transitions, production deployment, multi-instance delivery, and external-network one-second delivery remain unverified. A focused test injects `P2028` and `ENETUNREACH` and verifies in-process recovery. |
 
 ## Implemented features
 
@@ -39,7 +40,7 @@ The hackathon brief asks for a mobile-first cricket experience that fans can kee
 - The seed creates or updates an admin account, India and Australia, 22 players, and the `demo` match with its initial innings state.
 - The server connects to PostgreSQL through Prisma and starts the in-process `demo` simulator during startup. Each simulator tick stores a ball and updates the innings and match state in a transaction. Delivery sequence numbers increase from the match’s stored `lastSeq`.
 - The simulator targets a two-second interval and begins its first tick immediately. A short local run showed five consecutive persisted balls with gaps of about 2.0–2.1 seconds; this is not a long-duration or load test.
-- When the second innings ends, its transaction stores the result and marks the match completed without advancing the cycle. The match stays completed for `MATCH_INTERVAL_MS` (default 2000 ms, configurable from 1000 to 3000), then the next cycle starts. The result is derived from persisted target, runs, wickets, and team IDs; tied scores are labelled `Match tied`.
+- When the second innings ends, its transaction stores the result and marks the match completed without advancing the cycle. The match stays completed for `MATCH_INTERVAL_MS` (default 500 ms, configurable from 500 to 3000), then the next cycle starts. The result is derived from persisted target, runs, wickets, and team IDs; tied scores are labelled `Match tied`.
 - Match detail includes a server-derived `nextCycleAt` deadline and up to 20 recent persisted completed-cycle summaries. The scoreboard countdown follows that deadline after refresh/reconnect. The delivery timeline renders the previous result and an innings transition summary without assigning lifecycle events delivery sequence numbers.
 - `lastSeq` is preserved when the next cycle is created. Reconnecting during the completed pause receives the completed REST snapshot; the next cycle’s first ball continues the WebSocket sequence. Match and scorecard snapshots are retried if their cycle values straddle a cycle transition.
 - Error logging records the error type and code without printing the full error message, which could contain connection details.
@@ -175,6 +176,9 @@ Initial detail and scorecard requests may represent different commits. The clien
     ├── .gitignore
     ├── package.json
     ├── package-lock.json
+    ├── scripts/
+    │   ├── verify-rest-load.mjs
+    │   └── verify-websocket-load.mjs
     ├── prisma7.config.ts
     ├── prisma/
     │   ├── schema.prisma
@@ -183,6 +187,7 @@ Initial detail and scorecard requests may represent different commits. The clien
     │       ├── 20261222112424_init/migration.sql
     │       └── migration_lock.toml
     ├── src/
+    │   ├── diagnostics.js
     │   ├── app.js
     │   ├── server.js
     │   ├── db/client.js
@@ -201,10 +206,12 @@ Initial detail and scorecard requests may represent different commits. The clien
     │       └── state.js
     └── tests/
         ├── app.test.js
+        ├── diagnostics.test.js
         ├── logging.test.js
         ├── matches.test.js
         ├── simulator.test.js
         ├── scoring.test.js
+        ├── server.test.js
         └── websocket.test.js
 ```
 
@@ -225,9 +232,12 @@ Copy the root `.env.example` to `server/.env` only if `server/.env` does not alr
 | --- | --- | --- |
 | `DATABASE_URL` | Yes | Runtime PostgreSQL connection used by Prisma’s `pg` adapter. Use the Supabase shared session pooler on port 5432 for IPv4-compatible pooled connections. |
 | `DIRECT_URL` | Optional (recommended for migrations) | Prisma CLI connection. Use the direct endpoint if the machine supports IPv6 or the project has Supabase’s IPv4 add-on. On IPv4-only networks, use the session-pooler URL. If unset, Prisma falls back to `DATABASE_URL`, which must then be session mode. |
+| `SUPABASE_CA_CERT_PATH` | Yes for verified Supabase TLS | Path relative to the server working directory for the root CA certificate downloaded from Supabase Database Settings → SSL Configuration. Keep the certificate in ignored `server/certs/`. |
 | `JWT_SECRET` | Yes | Secret used to sign and verify auth tokens. Choose a long random value and keep it out of Git. |
 | `PORT` | No | HTTP server port; defaults to `3000`. |
-| `MATCH_INTERVAL_MS` | No | Completed-match pause before the next `demo` cycle, in milliseconds. Defaults to `2000`; accepted range is `1000`–`3000` to keep the simulator within the brief’s three-second delivery cadence. |
+| `MATCH_INTERVAL_MS` | No | Completed-match pause before the next `demo` cycle, in milliseconds. Defaults to `500`; accepted range is `500`–`3000`. The simulator schedules active deliveries at a one-second interval; end-to-end persisted gaps still depend on database work. |
+| `DIAGNOSTICS_ENABLED` | No | Set to `true` for structured request, database, simulator, pool, and WebSocket timing logs. Disabled by default. |
+| `DIAGNOSTICS_LOG_FILE` | No | Diagnostic JSONL path, relative to the backend working directory; defaults to `logs/diagnostics.jsonl`. The generated `server/logs/` directory is Git-ignored. |
 | `ADMIN_EMAIL` | For seeding | Email for the seeded admin account. |
 | `ADMIN_PASSWORD` | For seeding | Password for the seeded admin account. It is stored as an Argon2id hash. |
 | `GEMINI_API_KEY` | No | Reserved for a proposed Gemini integration; current source does not read it. |
@@ -238,7 +248,9 @@ For local development, leave both client values blank. Vite proxies `/api` and `
 
 For a split-origin deployment, copy `client/.env.example` to `client/.env.local` and set those public origins before building the client. Vite embeds `VITE_` values in the browser bundle, so do not put tokens, database URLs, passwords, or provider keys there.
 
-In the Supabase Dashboard, open the project’s **Connect** dialog and copy the connection strings there. Use the **Session pooler** string on port `5432` for `DATABASE_URL`. For `DIRECT_URL`, use the **Direct connection** string only when IPv6 or the IPv4 add-on is available; otherwise use the session-pooler string as well. Keep `sslmode=require` in both URLs. Percent-encode reserved characters in the database password. Do not use the transaction pooler for this persistent Node.js backend.
+In the Supabase Dashboard, open the project’s **Connect** dialog and copy the connection strings there. Use the **Session pooler** string on port `5432` for `DATABASE_URL`. For `DIRECT_URL`, use the **Direct connection** string only when IPv6 or the IPv4 add-on is available; otherwise use the session-pooler string as well. Add `sslmode=verify-full&sslrootcert=certs/supabase-ca.crt` to both URLs. Download the root CA certificate under **Database Settings → SSL Configuration** and save it as `server/certs/supabase-ca.crt`; set `SUPABASE_CA_CERT_PATH=certs/supabase-ca.crt`. The Prisma `pg` adapter loads that certificate and sets `ssl.rejectUnauthorized` to `true`; do not disable certificate verification. Percent-encode reserved characters in the database password. Do not use the transaction pooler for this persistent Node.js backend. Supabase documents `verify-full` as requiring its CA certificate for certificate and hostname verification ([SSL configuration](https://supabase.com/docs/guides/database/connecting-to-postgres#ssl)).
+
+When diagnostics are enabled, the backend writes sanitized JSONL records to `server/logs/diagnostics.jsonl` when started from the `server/` directory. Records include only route templates, request IDs, timings, Prisma codes/categories, pool counts, match IDs and sequence metadata. They do not include SQL, query parameters, raw error messages, credentials, tokens or connection hosts. The file is local, created with owner-only permissions, and ignored by Git.
 
 ## Local installation
 
@@ -308,7 +320,7 @@ The backend defaults to port `3000`. These are the HTTP routes currently registe
 | `GET /api/matches/:id/balls?since=<seq>` | Returns `{ "balls": [...] }` in ascending sequence order, strictly after the non-negative integer `since`. `since` defaults to `0`; an existing match with no later deliveries returns an empty array. Returns `400` for an invalid cursor and `404` for an unknown match. | Public |
 | `POST /api/matches/:id/simulate` | Starts the in-process simulator and returns `202` with `status` and `matchId`; returns `409` if that match’s simulator is already running. | Bearer token with admin role |
 
-The server automatically starts the seeded `demo` simulator on startup, so a request to start `demo` again in that same process returns `409`. After the second innings completes, the API and scorecard expose the completed result for `MATCH_INTERVAL_MS` before the simulator starts the next cycle. The default pause is two seconds; the interval is capped at three seconds to honor the brief’s continuous-demo cadence. The brief says the demo must generate at least one delivery every three seconds and loop forever, without an explicit inter-match exception, so this phase does not increase the interval to ten seconds. Prediction, leaderboard, chat, and Ask the Match endpoints are not implemented.
+The server automatically starts the seeded `demo` simulator on startup, so a request to start `demo` again in that same process returns `409`. After the second innings completes, the API and scorecard expose the completed result for `MATCH_INTERVAL_MS` before the next cycle starts. The default pause is 500 ms and the interval is capped at three seconds. The hackathon brief requires at least one persisted delivery every three seconds and an always-live looping demo, without stating an inter-match exception. Prediction, leaderboard, chat, and Ask the Match endpoints are not implemented.
 
 ### WebSocket delivery stream
 
@@ -321,7 +333,7 @@ ws://localhost:3000/ws?matchId=demo&since=12
 
 Both `matchId` and `since` are required. For a first connection use `since=0`; a reconnect should pass the last delivery sequence the client successfully processed. The cursor must be a non-negative database integer no greater than the match’s current `lastSeq`.
 
-The server registers the upgraded socket for buffering before it reads the replay boundary. Once the repeatable-read lookup captures `headSeq`, the server acknowledges and begins replay:
+The server registers the upgraded socket for buffering before it reads the replay boundary. A single match-head query captures `headSeq`, after which the server acknowledges and begins replay:
 
 ```json
 {"type":"subscribed","matchId":"demo","since":12,"headSeq":25,"replay":"in_progress"}
@@ -362,7 +374,7 @@ Every delivery is sent as a `type: "ball"` message using the same serializer as 
 
 The serialized `over` field is one-based. The frontend displays it as `(over - 1).ball`, while leaving the ordinal “Current over” heading unchanged. `ball` is based on legal deliveries, so a wide or no-ball repeats that number.
 
-The subscription boundary closes the setup race: events committed before the high-water snapshot are in history; events committed after it are buffered because the socket is already registered. Duplicate overlap is removed by sequence. The hub does not skip gaps: a missing historical or live sequence produces a `sequence_gap` error and closes that connection with code `1011`, allowing the client to retry from its last processed cursor. Client text messages receive an `unsupported_message` error and close with code `1008`.
+The subscription boundary closes the setup race: events committed before the high-water snapshot are in history; events committed after it are buffered because the socket is already registered. Duplicate overlap is removed by sequence. The process shares a single-flight match-head lookup for simultaneous subscriptions and caches up to 1,000 recent committed event payloads per match; older replay ranges fall back to ordered database batches. The hub does not skip gaps: a missing historical or live sequence produces a `sequence_gap` error and closes that connection with code `1011`, allowing the client to retry from its last processed cursor. Client text messages receive an `unsupported_message` error and close with code `1008`.
 
 Invalid connection parameters are rejected before upgrade with HTTP `400`; an unknown match gets `404`; a database lookup failure gets `503`. A cursor ahead of `lastSeq` gets `400`. Replay database failures return a generic `replay_failed` frame and close with code `1011`. The per-client live-during-replay buffer is bounded to 256 KiB or 1,000 events; overflow closes with code `1013` so the client can retry from its last processed cursor. Replay queries use bounded 100-row pages and are not silently truncated. The server pings clients every 30 seconds, removes disconnected or failed clients, and closes clients whose outgoing buffer exceeds 256 KiB. Shutdown removes the bus listener and closes WebSocket clients.
 
@@ -401,9 +413,41 @@ From the repository root, run the client checks:
 
 Install backend dependencies before running the client tests; the client test script reuses `server/node_modules/vitest` rather than adding a second Vitest dependency.
 
-The frontend suite passes **66 tests across 5 files**. It covers API contracts, match UI, completed/tied result rendering, lifecycle ordering and deduplication, traditional scorecard rendering, mobile detail controls, live-over summaries, delivery updates and indicator semantics, history/live overlap and retry, malformed events, reconnect protocol behavior, and cleanup. REST and WebSocket dependencies use controlled mocks; no frontend test connects to Supabase. The backend suite passes **71 tests across 6 files** (from the prior backend run), covering health, auth, match reads, persisted prior-cycle summaries and deadlines, replay/live WebSockets, simulator publication, scoring, result calculation, completed-state retention, and automatic cycle transition. Prisma data is mocked while HTTP tests use local sockets. Frontend Oxlint and the Vite production build pass.
+The current frontend suite passes **66 tests across 5 files**; the backend suite passes **81 tests across 8 files**. Frontend requests use controlled mocks and backend unit/API tests mock Prisma; these suites do not replace live database or multi-client checks. Oxlint and the Vite production build pass.
 
-A controlled 25-message loopback test measured backend `publishBall()` to parsed client-message receipt at median **0.05 ms** and maximum **0.12 ms** in an earlier run. It does not measure database replay time, external network latency, or production performance. Earlier headless Chrome smoke checks captured one 320px match-list view, but requests for match details and a desktop match list intermittently returned the generic HTTP 500 page. The current redesign has not yet been visually checked at the requested viewport widths with live match data.
+### Controlled backend stability verification
+
+The following results were captured against one already-running local backend and its existing Supabase database. No database reset or second simulator was used. Previous failure evidence showed pool pressure during concurrent WebSocket handshakes (10 total, 0 idle, up to 10 waiting) and transaction-acquisition `P2028` errors around the configured acquisition window. Long simulator transactions also spent about 5.35 seconds in the callback and about 5.74 seconds through failure/commit handling. This supports transaction/pool contention as a contributor; it does not establish a Supabase free-tier limit as the cause.
+
+After the optimizations, the load script completed **375/375 HTTP 2xx requests**: sequential 5 per endpoint, concurrency 5 with 10 per endpoint, concurrency 10 with 20 per endpoint, and concurrency 20 with 40 per endpoint. There were no HTTP 500s or transport failures. At concurrency 20 (40 requests per endpoint), measured average / p50 / p95 / p99 / maximum latency in milliseconds was:
+
+| Endpoint | Requests | Avg | p50 | p95 | p99 | Max |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Health | 40 | 12.83 | 11.83 | 23.47 | 24.96 | 24.96 |
+| Match list | 40 | 360.84 | 418.72 | 602.20 | 628.96 | 628.96 |
+| Match detail | 40 | 413.35 | 456.24 | 652.67 | 687.13 | 687.13 |
+| Scorecard | 40 | 378.72 | 411.85 | 599.74 | 621.03 | 621.03 |
+| Ball history | 40 | 438.78 | 441.30 | 677.15 | 685.78 | 685.78 |
+
+The hackathon brief sets no REST latency threshold. This is a local sample, not a guarantee. Before optimization, a 35-request mixed run had 9 HTTP 500s (average 1,801 ms, p95 3,425 ms, max 5,657 ms); later diagnostics observed P2028 during concurrent work.
+
+The simulator schedules delivery ticks every one second, uses cached team rosters within a cycle, and performs the match lock/read in one query. It avoids relation reads after delivery insertion. Match list, detail, scorecard, and ball-history reads now use a single PostgreSQL statement each, removing avoidable interactive read-transaction acquisition and commit round trips while retaining statement-level snapshot consistency. The WebSocket hub shares in-process match-head reads and keeps a bounded recent-event replay ring, with database fallback for older cursors. Delivery persistence and score updates remain transactional, and broadcasts remain post-commit. Simulator transaction failures use bounded retry delays of 1, 2, 4, 8, 16 and 30 seconds (30-second cap); successful transactions reset the backoff. The runner remains single-flight, and each attempt reads the persisted match state and sequence inside its transaction.
+
+In the final 50-client local WebSocket check, all clients synchronized and received **20 newly generated deliveries each**: 1,000 receipts, with **zero missing, duplicate, or out-of-order events** and 50 cleanup records. Generation-to-receipt was average **882.44 ms**, p95 **1,233.77 ms**, max **1,275.73 ms**. At least 51 receipts exceeded one second (the exact count was not captured). Commit-to-receipt was average **2.95 ms**, p95 **5.63 ms**, max **9.59 ms**. The run missed the one-second target at p95 and maximum. Same-host monotonic timestamps were used; one pre-existing UI connection was also subscribed. This captured run predates the measurement script’s p99 and over-one-second count output, so generation/commit p99 and the exact over-one-second count were not recorded. Public-network timing remains unverified.
+
+A separate five-client replay check replayed 25 earlier balls, then delivered three new live balls per client in order with no missing/duplicates; its live generation-to-receipt maximum was **1,025.24 ms**. A fresh final verification window contained 193 persisted-delivery gaps: average **1,373.52 ms**, p95 **1,732.27 ms**, maximum **5,601.35 ms**, with **1/193** over three seconds. It included one first-to-second innings transition at **1,198.07 ms**, but no completed-match/cycle transition. At the 5,601 ms gap, diagnostics recorded a `P2028` transaction timeout after 2,006 ms, followed by `ENETUNREACH`; the next successful transaction spent 1,475 ms acquiring/executing before commit. The pool showed no waiting requests. No HTTP 5xx occurred in the 375-request REST load run. The backend continued serving REST, but its persisted sequence stopped at **10,690**. After reloading the existing watched child, the sequence advanced from 10,690; REST returned contiguous history **10,691–10,727**, and a WebSocket replay later delivered **10,691–10,765** followed by live **10,766**. This verifies persisted-state recovery and replay continuity after reload. The focused retry test separately covers automatic in-process recovery from injected transient failures. The exact underlying network cause is not established.
+
+Earlier post-optimization runs showed one cycle-transition gap of **2,706.59 ms** with a 500 ms pause and 979 ms initialization. That earlier pass is not part of the fresh final verification window. Persisted-state progress was later restored after reloading the existing watched child; long-run cadence remains unverified.
+
+Repeat the controlled checks from the repository root (the backend must already be running once; diagnostics must be enabled for WebSocket stage timing):
+
+```bash
+(cd server && npm run verify:rest-load)
+(cd server && WS_LOAD_CLIENTS=50 WS_LOAD_EVENTS=3 npm run verify:websocket-load)
+(cd server && WS_LOAD_CLIENTS=5 WS_LOAD_EVENTS=3 WS_LOAD_REPLAY_BEHIND=5 npm run verify:websocket-load)
+```
+
+The REST script stops escalating after any non-2xx response or transport failure. The WebSocket script reports replay separately from live delivery latency, uses same-host `process.hrtime.bigint()` diagnostic timestamps, and checks cleanup records. Do not run another backend or simulator to execute these scripts.
 
 From the repository root, start the backend in Terminal 1:
 
@@ -455,7 +499,7 @@ socket.onmessage = ({ data }) => {
 ## Security considerations
 
 - Keep `server/.env` and database credentials private. The root `.gitignore` ignores `.env` and `.env.*` while allowing `.env.example`.
-- Keep `sslmode=require` and URL-encode reserved password characters in PostgreSQL URLs.
+- Keep `sslmode=verify-full` and URL-encode reserved password characters in PostgreSQL URLs.
 - Passwords use Argon2id; JWTs are verified on the server, and the server assigns new users the `fan` role. Admin privileges come from the seed configuration.
 - Request bodies are validated with Zod. Error logging omits full error messages to reduce the chance of printing credentials.
 - Express CORS currently uses its default permissive configuration. Restrict allowed origins before exposing a production deployment.
@@ -468,27 +512,27 @@ socket.onmessage = ({ data }) => {
 - The match summary list refreshes every 30 seconds and when the browser regains focus. A detail view uses its active socket and refreshes snapshots after sync and innings/cycle boundaries.
 - When recent history retrieval fails but the socket remains available, the view keeps functioning and shows a history warning; it does not invent deliveries.
 - Required run rate uses the simulator’s current 120-legal-ball limit because the match API does not expose an innings quota.
-- A completed demo cycle is retained for the configured inter-match pause (default two seconds) before the next cycle. The backend persists the innings result and completed status; the UI refreshes from that authoritative snapshot.
+- A completed demo cycle is retained for the configured inter-match pause (default 500 ms) before the next cycle. The backend persists the innings result and completed status; the UI refreshes from that authoritative snapshot.
 - The recent delivery feed keeps up to 50 balls and adds persisted match-result and innings-transition summaries. Prior completed-cycle result metadata is bounded to the latest 20 cycles; the current-over strip is restricted to the newest cycle and innings.
 - The scorecard response contains dismissal counts but no dismissal type or reliable participation/did-not-bat flag. The UI shows `Out` for recorded dismissals and only shows `Not out` for a batter with faced balls and no recorded dismissal.
 - Total extras are derivable from the full scorecard aggregates, but the API has no extras breakdown or maidens. The UI does not derive fall of wickets from its bounded delivery feed.
 - `GET /api/matches` provides a current-cycle scoreboard, not both innings' full final scores. Completed match cards show the persisted result and link to the detail scorecard for both innings rather than deriving a missing score.
 - The schema includes prediction and message models, but their APIs and business logic are not implemented.
 - The owner-reported manual checks cover live scores, scorecards, reconnect replay, innings transition, completed match result, cycle restart, outage recovery, and responsive layout. The current UI redesign still needs browser verification at the listed viewport widths; no browser pass is claimed here.
-- In the prior Phase 2.6 local concurrency run, 9 of 35 REST requests returned HTTP 500 while sequential requests succeeded. The cause was not identified. The run is not a production benchmark, and the 50-client / one-second delivery target remains unverified.
-- During the Phase 2.7 read-only browser/API check, health, match list, detail, and scorecard requests each returned HTTP 200 once (roughly 0.008, 2.88, 1.55, and 2.34 seconds respectively); a full-history `balls?since=0` request timed out at three seconds. Separate Chrome captures then showed HTTP 500 for a detail request and a match-list request. These intermittent failures remain unexplained; no application logic was changed to mask them.
+- The prior concurrent REST failures were followed by instrumented P2028 transaction-acquisition failures. Single-statement read paths and shorter simulator transactions were implemented; the latest 375-request local run had no failures. This does not establish long-run or deployed stability.
+- One earlier post-adjustment match transition measured below three seconds. The fresh final window recorded a 5,601 ms active-play gap with `P2028` followed by `ENETUNREACH`; persisted-state progress resumed after reloading the existing watched child. Sustained cadence is not established, and the 50-client p95 exceeded one second.
 - The WebSocket route is public and does not authenticate clients or restrict `Origin`; add deployment policy before exposing it beyond the demo.
 - `@google/genai` is present in server dependencies but unused in source. There is no Gemini commentary, Q&A, or moderation implementation.
 - The simulator is in-process. There is no distributed leader election or multi-instance coordination; run one backend instance for the demo.
-- The short local simulator check does not establish long-run timing, production availability, or 50-client fan-out performance.
+- The local REST load passed; the 50-client fan-out preserved ordering and delivery completeness but missed the one-second p95/max target. Neither check establishes production availability.
 
 ## Upcoming development roadmap
 
-1. Browser-check the current layouts and lifecycle timeline at 320, 360, 390, 430, 768, 1024, 1280, and 1440px; investigate the unexplained REST 500s before claiming load reliability.
+1. Browser-check the current layouts and lifecycle timeline at 320, 360, 390, 430, 768, 1024, 1280, and 1440px; repeat simulator transition cadence checks over a longer run.
 2. Implement predictions, settlement, and leaderboard behavior.
 3. Add match chat, rate limiting, and moderation.
 4. Integrate grounded AI commentary and Ask the Match using stored match data; keep AI work off the scoring path.
-5. Add database integration tests, long-running simulator checks, and multi-client realtime/load verification.
+5. Add durable database integration tests and repeat multi-client realtime/load checks in the deployment environment.
 
 ## Phase 2.6 manual end-to-end checklist
 
@@ -503,4 +547,4 @@ socket.onmessage = ({ data }) => {
 9. Compare visible match and scorecard values with the REST response and confirm no status says connected before `sync_complete`.
 10. After a cycle changes, confirm the feed order is the new cycle’s first delivery, the new-cycle separator, the previous cycle’s persisted result (both final scores and overs), then the previous final delivery. Confirm that prior-cycle balls do not appear in the new current-over strip.
 
-Automated checks cover the lifecycle summaries and API deadline. The owner reports that the underlying match-result and automatic restart behavior passed manual tests; this redesign has not been independently verified across the requested browser widths or against a stable live local Supabase-backed application. Phase 2.6 remains open, and the pending 50-client load check is separate from this UI work.
+Automated checks cover lifecycle summaries, transaction retry recovery, and API deadlines. The owner reports that match-result and automatic restart behavior passed manual tests; this pass does not independently verify every requested browser width. Phase 2.6 remains open because long-run simulator cadence, the 50-client one-second p95, and deployed-network behavior remain unverified.

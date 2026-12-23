@@ -10,6 +10,8 @@ server/generated/
 
 # Logs and local editor files
 *.log
+server/logs/
+server/certs/
 .DS_Store
 .idea/
 .vscode/

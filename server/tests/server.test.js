@@ -1,0 +1,111 @@
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { createServer } from 'node:http'
+import { startServer } from '../src/server.js'
+
+const originalJwtSecret = process.env.JWT_SECRET
+const runningServers = new Set()
+
+afterEach(async () => {
+  for (const server of runningServers) {
+    if (!server.listening) continue
+    await new Promise((resolve) => server.close(resolve))
+  }
+  runningServers.clear()
+  if (originalJwtSecret === undefined) delete process.env.JWT_SECRET
+  else process.env.JWT_SECRET = originalJwtSecret
+  vi.restoreAllMocks()
+})
+
+function makeServerFactory(onCreate = () => {}) {
+  return () => {
+    const server = createServer((_request, response) => response.end('ok'))
+    runningServers.add(server)
+    onCreate(server)
+    return server
+  }
+}
+
+describe('HTTP server lifecycle', () => {
+  it('starts the simulator only after the HTTP port is listening and drains it before Prisma disconnect', async () => {
+    process.env.JWT_SECRET = 'test-secret-long-enough-for-server-tests'
+    const calls = []
+    let httpServer
+    const prisma = { $connect: vi.fn(async () => { calls.push('connect') }) }
+    const started = await startServer({
+      port: 0,
+      installSignalHandlers: false,
+      prismaProvider: () => prisma,
+      disconnect: async () => { calls.push('disconnect') },
+      simulatorStarter: async () => {
+        calls.push(`simulator-start:${httpServer.listening}`)
+        return true
+      },
+      simulatorStopper: async () => { calls.push('simulator-stop') },
+      appFactory: () => () => {},
+      httpServerFactory: makeServerFactory((server) => { httpServer = server }),
+      websocketHubFactory: () => ({ close: async () => { calls.push('websocket-close') } }),
+    })
+
+    expect(httpServer.listening).toBe(true)
+    expect(calls).toEqual(['connect', 'simulator-start:true'])
+    await started.shutdown()
+    expect(calls).toEqual(['connect', 'simulator-start:true', 'simulator-stop', 'websocket-close', 'disconnect'])
+    expect(httpServer.listening).toBe(false)
+  })
+
+  it('does not start the simulator when the configured port cannot be bound', async () => {
+    process.env.JWT_SECRET = 'test-secret-long-enough-for-server-tests'
+    const occupied = createServer((_request, response) => response.end('occupied'))
+    runningServers.add(occupied)
+    await new Promise((resolve) => occupied.listen(0, '127.0.0.1', resolve))
+    const port = occupied.address().port
+    const calls = []
+    const prisma = {
+      $connect: vi.fn(async () => { calls.push('connect') }),
+      $transaction: vi.fn(),
+    }
+    const simulatorStarter = vi.fn(async () => { calls.push('simulator-start'); return true })
+
+    await expect(startServer({
+      port,
+      installSignalHandlers: false,
+      prismaProvider: () => prisma,
+      disconnect: async () => { calls.push('disconnect') },
+      simulatorStarter,
+      simulatorStopper: async () => { calls.push('simulator-stop') },
+      appFactory: () => () => {},
+      httpServerFactory: makeServerFactory(),
+      websocketHubFactory: () => ({ close: async () => { calls.push('websocket-close') } }),
+    })).rejects.toMatchObject({ code: 'EADDRINUSE' })
+
+    expect(simulatorStarter).not.toHaveBeenCalled()
+    expect(calls).toEqual(['connect', 'websocket-close', 'disconnect'])
+    expect(prisma.$transaction).not.toHaveBeenCalled()
+  })
+
+  it('waits for simulator shutdown before disconnecting Prisma and makes shutdown idempotent', async () => {
+    process.env.JWT_SECRET = 'test-secret-long-enough-for-server-tests'
+    const calls = []
+    let releaseStop
+    const stopped = new Promise((resolve) => { releaseStop = resolve })
+    const started = await startServer({
+      port: 0,
+      installSignalHandlers: false,
+      prismaProvider: () => ({ $connect: async () => {} }),
+      disconnect: async () => { calls.push('disconnect') },
+      simulatorStarter: async () => true,
+      simulatorStopper: async () => { calls.push('stop-begin'); await stopped; calls.push('stop-end') },
+      appFactory: () => () => {},
+      httpServerFactory: makeServerFactory(),
+      websocketHubFactory: () => ({ close: async () => { calls.push('websocket-close') } }),
+    })
+
+    const firstShutdown = started.shutdown()
+    const secondShutdown = started.shutdown()
+    await Promise.resolve()
+    expect(calls).toEqual(['stop-begin'])
+    releaseStop()
+    await Promise.all([firstShutdown, secondShutdown])
+    expect(calls).toEqual(['stop-begin', 'stop-end', 'websocket-close', 'disconnect'])
+  })
+})

@@ -5,6 +5,7 @@ import { pathToFileURL } from 'node:url'
 import { createApp } from './app.js'
 import { getPrismaClient, disconnectPrisma } from './db/client.js'
 import { logSafeError } from './logging.js'
+import { describeConnectionUrl, flushDiagnosticLog, logDiagnostic, safeErrorCategory } from './diagnostics.js'
 import { startSimulator, stopSimulator } from './simulator/runner.js'
 import { createWebSocketHub } from './services/websocketHub.js'
 
@@ -24,47 +25,105 @@ function closeHttpServer(server) {
   return new Promise((resolveClose) => server.close(resolveClose))
 }
 
-export async function startServer({ port = Number(process.env.PORT || 3000), installSignalHandlers = true } = {}) {
+export async function startServer({
+  port = Number(process.env.PORT || 3000),
+  installSignalHandlers = true,
+  prismaProvider = getPrismaClient,
+  simulatorStarter = startSimulator,
+  simulatorStopper = stopSimulator,
+  disconnect = disconnectPrisma,
+  appFactory = createApp,
+  httpServerFactory = createServer,
+  websocketHubFactory = createWebSocketHub,
+} = {}) {
   if (!process.env.JWT_SECRET) {
     throw new Error('JWT_SECRET is required. Copy .env.example to server/.env and set it before starting.')
   }
 
-  const prisma = getPrismaClient()
-  const server = createServer(createApp())
-  const websocketHub = createWebSocketHub({ server })
-  let shuttingDown = false
+  const prisma = prismaProvider()
+  const server = httpServerFactory(appFactory())
+  const websocketHub = websocketHubFactory({ server })
+  let shutdownPromise
+  let simulatorStarted = false
+  let simulatorStartupPromise
 
   async function shutdown(signal) {
-    if (shuttingDown) return
-    shuttingDown = true
+    if (shutdownPromise) return shutdownPromise
     if (signal) console.log(`Received ${signal}; shutting down`)
-    stopSimulator('demo')
-    await websocketHub.close()
-    await closeHttpServer(server)
-    await disconnectPrisma()
+    shutdownPromise = (async () => {
+      let shutdownError
+      if (simulatorStartupPromise) {
+        try {
+          await simulatorStartupPromise
+        } catch {
+          // Startup reports this failure; there is no simulator to stop.
+        }
+      }
+      try {
+        if (simulatorStarted) await simulatorStopper('demo')
+      } catch (error) {
+        shutdownError = error
+      }
+      try {
+        await websocketHub.close()
+      } catch (error) {
+        shutdownError ??= error
+      }
+      try {
+        await closeHttpServer(server)
+      } catch (error) {
+        shutdownError ??= error
+      }
+      try {
+        await disconnect()
+      } catch (error) {
+        shutdownError ??= error
+      }
+      if (shutdownError) throw shutdownError
+    })()
+    return shutdownPromise
   }
 
   try {
     await prisma.$connect()
-    await startSimulator('demo')
+    logDiagnostic({
+      event: 'db.connected',
+      runtime: describeConnectionUrl(process.env.DATABASE_URL),
+      migration: describeConnectionUrl(process.env.DIRECT_URL || process.env.DATABASE_URL),
+    })
     await listen(server, port)
+    // Simulator work can mutate PostgreSQL, so it must never begin until this
+    // process owns its HTTP port. A failed bind exits through the cleanup path.
+    if (installSignalHandlers) {
+      process.once('SIGINT', () => {
+        void shutdown('SIGINT').catch((error) => logSafeError('Server shutdown failed', error))
+      })
+      process.once('SIGTERM', () => {
+        void shutdown('SIGTERM').catch((error) => logSafeError('Server shutdown failed', error))
+      })
+    }
+    simulatorStartupPromise = Promise.resolve()
+      .then(() => simulatorStarter('demo'))
+      .then((started) => {
+        simulatorStarted = started !== false
+        return started
+      })
+    await simulatorStartupPromise
     console.log(`Krikbuzz Live API listening on port ${port}`)
   } catch (error) {
     logSafeError('Server startup failed', error)
-    stopSimulator('demo')
-    await websocketHub.close()
-    await closeHttpServer(server)
-    await disconnectPrisma()
+    logDiagnostic({
+      event: 'server.startup_failed',
+      prismaCode: typeof error?.code === 'string' ? error.code : null,
+      errorCategory: safeErrorCategory(error),
+    })
+    await flushDiagnosticLog()
+    try {
+      await shutdown()
+    } catch (cleanupError) {
+      logSafeError('Server startup cleanup failed', cleanupError)
+    }
     throw error
-  }
-
-  if (installSignalHandlers) {
-    process.once('SIGINT', () => {
-      void shutdown('SIGINT').catch((error) => logSafeError('Server shutdown failed', error))
-    })
-    process.once('SIGTERM', () => {
-      void shutdown('SIGTERM').catch((error) => logSafeError('Server shutdown failed', error))
-    })
   }
 
   return { server, websocketHub, shutdown: () => shutdown() }

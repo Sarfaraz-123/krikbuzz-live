@@ -6,19 +6,20 @@ vi.mock('../src/db/client.js', () => ({ getPrismaClient }))
 const { readMatchInterval, startSimulator, stopSimulator } = await import('../src/simulator/runner.js')
 const { subscribeToBalls } = await import('../src/services/ballBus.js')
 
-afterEach(() => {
-  stopSimulator('demo')
+afterEach(async () => {
+  await stopSimulator('demo')
   vi.clearAllMocks()
   vi.useRealTimers()
 })
 
 describe('simulator delivery publication', () => {
-  it('uses a two-second inter-match interval and validates configured limits', () => {
-    expect(readMatchInterval('')).toBe(2_000)
+  it('uses the cadence-safe inter-match interval and validates configured limits', () => {
+    expect(readMatchInterval('')).toBe(500)
+    expect(readMatchInterval('500')).toBe(500)
     expect(readMatchInterval('1000')).toBe(1_000)
     expect(readMatchInterval('3000')).toBe(3_000)
-    expect(() => readMatchInterval('999')).toThrow('between 1000 and 3000')
-    expect(() => readMatchInterval('3001')).toThrow('between 1000 and 3000')
+    expect(() => readMatchInterval('499')).toThrow('between 500 and 3000')
+    expect(() => readMatchInterval('3001')).toThrow('between 500 and 3000')
   })
 
   it('publishes the shared ball event only after the database transaction resolves', async () => {
@@ -45,11 +46,16 @@ describe('simulator delivery publication', () => {
       id: 'demo',
       teamAId: 1,
       teamBId: 2,
+      teamA: { players: [{ id: 11, name: 'Batter' }, { id: 12, name: 'Partner' }] },
+      teamB: { players: [{ id: 21, name: 'Bowler' }] },
       lastSeq: 12,
       simulatorState,
     }
     const tx = {
-      $queryRaw: vi.fn().mockResolvedValue([]),
+      $queryRaw: vi.fn().mockImplementation(async () => [{
+        id: 'demo', teamAId: 1, teamBId: 2, currentCycle: 1, lastSeq: 12, status: 'live',
+        simulatorState, teamAName: 'India', teamBName: 'Australia',
+      }]),
       match: {
         findUnique: vi.fn().mockResolvedValue(match),
         update: vi.fn().mockResolvedValue(undefined),
@@ -100,6 +106,119 @@ describe('simulator delivery publication', () => {
     expect(prisma.$transaction).toHaveBeenCalledOnce()
   })
 
+  it('backs off transient transaction failures and resumes from the persisted sequence without overlap', async () => {
+    vi.useFakeTimers()
+    const simulatorState = {
+      cycle: 3, inningsNumber: 1, inningsId: 30, battingTeamId: 1, bowlingTeamId: 2,
+      target: null, runs: 4, wickets: 0, legalBalls: 2,
+      strikerId: 11, nonStrikerId: 12, bowlerId: 21,
+      batterIds: [11, 12], bowlerIds: [21], nextBatterIndex: 2, bowlerIndex: 0,
+    }
+    const match = {
+      id: 'demo', status: 'live', currentCycle: 3, lastSeq: 40,
+      teamAId: 1, teamBId: 2,
+      teamA: { players: [{ id: 11, name: 'Batter' }, { id: 12, name: 'Partner' }] },
+      teamB: { players: [{ id: 21, name: 'Bowler' }] },
+      simulatorState,
+    }
+    const tx = {
+      $queryRaw: vi.fn().mockResolvedValue([{
+        id: 'demo', teamAId: 1, teamBId: 2, currentCycle: 3, lastSeq: 40, status: 'live',
+        simulatorState, teamAName: 'India', teamBName: 'Australia',
+      }]),
+      ball: { create: vi.fn().mockImplementation(async ({ data }) => ({
+        ...data,
+        createdAt: new Date('2026-12-23T00:00:00.000Z'),
+        striker: { id: data.strikerId, name: 'Batter' },
+        nonStriker: { id: data.nonStrikerId, name: 'Partner' },
+        bowler: { id: data.bowlerId, name: 'Bowler' },
+      })) },
+      innings: { update: vi.fn().mockResolvedValue(undefined) },
+      match: { update: vi.fn().mockResolvedValue(undefined) },
+    }
+    let transactionCalls = 0
+    let activeTransactions = 0
+    let maxActiveTransactions = 0
+    const prisma = {
+      match: { findUnique: vi.fn().mockResolvedValue({
+        ...match,
+        teamA: { players: [{ id: 11, name: 'Batter', battingOrder: 1, isBowler: true }, { id: 12, name: 'Partner', battingOrder: 2, isBowler: false }] },
+        teamB: { players: [{ id: 21, name: 'Bowler', battingOrder: 1, isBowler: true }] },
+      }) },
+      $transaction: vi.fn(async (callback) => {
+        transactionCalls += 1
+        if (transactionCalls <= 2) {
+          const error = new Error('transient database failure')
+          error.code = transactionCalls === 1 ? 'P2028' : 'ENETUNREACH'
+          throw error
+        }
+        activeTransactions += 1
+        maxActiveTransactions = Math.max(maxActiveTransactions, activeTransactions)
+        try {
+          return await callback(tx)
+        } finally {
+          activeTransactions -= 1
+        }
+      }),
+    }
+    getPrismaClient.mockReturnValue(prisma)
+
+    const events = []
+    const unsubscribe = subscribeToBalls((event) => events.push(event))
+    await expect(startSimulator('demo', {
+      deliveryIntervalMs: 1,
+      deliveryPicker: () => ({ batRuns: 1, extras: 0, isLegal: true, isWicket: false }),
+    })).resolves.toBe(true)
+    for (let i = 0; i < 8; i += 1) await Promise.resolve()
+    expect(transactionCalls).toBe(1)
+    await vi.advanceTimersByTimeAsync(999)
+    expect(transactionCalls).toBe(1)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(transactionCalls).toBe(2)
+    await vi.advanceTimersByTimeAsync(1_999)
+    expect(transactionCalls).toBe(2)
+    await vi.advanceTimersByTimeAsync(1)
+    for (let i = 0; i < 8; i += 1) await Promise.resolve()
+
+    expect(events).toHaveLength(1)
+    expect(events[0]).toMatchObject({ seq: 41, cycle: 3, innings: 1, totalRuns: 5 })
+    expect(transactionCalls).toBe(3)
+    expect(maxActiveTransactions).toBe(1)
+    unsubscribe()
+  })
+
+  it('waits for an in-flight delivery transaction on shutdown and schedules no later ticks', async () => {
+    vi.useFakeTimers()
+    let releaseTransaction
+    const transactionPending = new Promise((resolve) => { releaseTransaction = resolve })
+    const match = {
+      id: 'demo', status: 'live', currentCycle: 1, lastSeq: 0,
+      teamA: { players: [{ id: 11, name: 'India Batter' }] },
+      teamB: { players: [{ id: 21, name: 'Australia Bowler' }] },
+      simulatorState: { cycle: 1, inningsId: 10 }, innings: [],
+    }
+    const prisma = {
+      match: { findUnique: vi.fn().mockResolvedValue(match) },
+      $transaction: vi.fn(() => transactionPending),
+    }
+    getPrismaClient.mockReturnValue(prisma)
+
+    await expect(startSimulator('demo', { deliveryIntervalMs: 10 })).resolves.toBe(true)
+    expect(prisma.$transaction).toHaveBeenCalledOnce()
+
+    let stopCompleted = false
+    const stopPromise = stopSimulator('demo').then(() => { stopCompleted = true })
+    await Promise.resolve()
+    expect(stopCompleted).toBe(false)
+
+    releaseTransaction({ event: null, matchCompleted: false })
+    await stopPromise
+    await vi.advanceTimersByTimeAsync(100)
+
+    expect(stopCompleted).toBe(true)
+    expect(prisma.$transaction).toHaveBeenCalledOnce()
+  })
+
   it('persists the final result, holds the completed cycle, then starts the next cycle without resetting seq', async () => {
     vi.useFakeTimers()
     const simulatorState = {
@@ -123,14 +242,18 @@ describe('simulator delivery publication', () => {
     const match = {
       id: 'demo', status: 'live', currentCycle: 1, lastSeq: 9,
       teamAId: 1, teamBId: 2,
-      teamA: { id: 1, name: 'India', code: 'IND' },
-      teamB: { id: 2, name: 'Australia', code: 'AUS' },
+      teamA: { id: 1, name: 'India', code: 'IND', players: [{ id: 11, name: 'India Batter', battingOrder: 1, isBowler: true }, { id: 12, name: 'India Partner', battingOrder: 2, isBowler: true }] },
+      teamB: { id: 2, name: 'Australia', code: 'AUS', players: [{ id: 21, name: 'Australia Batter', battingOrder: 1, isBowler: true }, { id: 22, name: 'Australia Partner', battingOrder: 2, isBowler: false }] },
       simulatorState,
       innings: [],
     }
     const inningsUpdates = []
     const tx = {
-      $queryRaw: vi.fn().mockResolvedValue([]),
+      $queryRaw: vi.fn().mockImplementation(async () => [{
+        id: 'demo', teamAId: 1, teamBId: 2, currentCycle: match.currentCycle, lastSeq: match.lastSeq,
+        status: match.status, simulatorState: match.simulatorState,
+        teamAName: 'India', teamBName: 'Australia',
+      }]),
       match: {
         findUnique: vi.fn().mockImplementation(async () => match),
         update: vi.fn().mockImplementation(async ({ data }) => Object.assign(match, data)),

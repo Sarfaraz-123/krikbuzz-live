@@ -7,7 +7,7 @@ const date = new Date('2026-12-22T12:00:00.000Z')
 function makeApp(tx) {
   const transaction = vi.fn((callback) => callback(tx))
   const app = createApp({
-    prismaProvider: () => ({ $transaction: transaction }),
+    prismaProvider: () => ({ $transaction: transaction, $queryRaw: tx.$queryRaw }),
     simulatorStarter: vi.fn(),
   })
   return { app, transaction }
@@ -55,10 +55,9 @@ function inningsFixture(overrides = {}) {
 
 describe('match read APIs', () => {
   it('lists persisted matches and derives the live scoreboard from persisted innings', async () => {
-    const match = matchFixture({
-      innings: [inningsFixture()],
-    })
-    const tx = { match: { findMany: vi.fn().mockResolvedValue([match]) } }
+    const match = matchFixture({ innings: [inningsFixture()] })
+    const query = vi.fn().mockResolvedValue([match])
+    const tx = { $queryRaw: query }
     const { app, transaction } = makeApp(tx)
 
     const response = await request(app).get('/api/matches')
@@ -80,17 +79,14 @@ describe('match read APIs', () => {
         runRate: 10,
       },
     })
-    expect(tx.match.findMany).toHaveBeenCalledOnce()
-    expect(transaction).toHaveBeenCalledWith(expect.any(Function), { isolationLevel: 'RepeatableRead' })
+    expect(query).toHaveBeenCalledOnce()
+    expect(transaction).not.toHaveBeenCalled()
   })
 
   it('returns match details with current-cycle innings and synchronization sequence', async () => {
     const match = matchFixture()
-    const tx = {
-      match: { findUnique: vi.fn().mockResolvedValue(match) },
-      innings: { findMany: vi.fn().mockResolvedValue([inningsFixture()]) },
-    }
-    const { app } = makeApp(tx)
+    const query = vi.fn().mockResolvedValue([{ ...match, innings: [inningsFixture()] }])
+    const { app, transaction } = makeApp({ $queryRaw: query })
 
     const response = await request(app).get('/api/matches/demo')
 
@@ -102,11 +98,8 @@ describe('match read APIs', () => {
       innings: [{ number: 1, runs: 5, overs: '0.3' }],
       scoreboard: { runs: 5, legalBalls: 3, runRate: 10 },
     })
-    expect(tx.innings.findMany).toHaveBeenCalledWith(expect.objectContaining({
-      where: { matchId: 'demo', cycle: { lte: 1 } },
-      orderBy: [{ cycle: 'desc' }, { number: 'desc' }],
-      take: 42,
-    }))
+    expect(query).toHaveBeenCalledOnce()
+    expect(transaction).not.toHaveBeenCalled()
   })
 
   it('returns authoritative prior-cycle results and the current cycle deadline', async () => {
@@ -125,11 +118,8 @@ describe('match read APIs', () => {
       runs: 0, wickets: 0, legalBalls: 0,
     })
     const match = matchFixture({ currentCycle: 2 })
-    const tx = {
-      match: { findUnique: vi.fn().mockResolvedValue(match) },
-      innings: { findMany: vi.fn().mockResolvedValue([current, priorSecond, priorFirst]) },
-    }
-    const { app } = makeApp(tx)
+    const query = vi.fn().mockResolvedValue([{ ...match, innings: [current, priorSecond, priorFirst] }])
+    const { app } = makeApp({ $queryRaw: query })
 
     const response = await request(app).get('/api/matches/demo')
 
@@ -157,11 +147,9 @@ describe('match read APIs', () => {
       id: 12, cycle: 1, number: 2, battingTeamId: 2, battingTeam: team(2, 'Australia', 'AUS'),
       status: 'completed', result: 'India won by 17 runs',
     })
-    const tx = {
-      match: { findUnique: vi.fn().mockResolvedValue(matchFixture({ currentCycle: 2 })) },
-      innings: { findMany: vi.fn().mockResolvedValue([current, onlyPreviousFinalInnings]) },
-    }
-    const { app } = makeApp(tx)
+    const match = matchFixture({ currentCycle: 2 })
+    const query = vi.fn().mockResolvedValue([{ ...match, innings: [current, onlyPreviousFinalInnings] }])
+    const { app } = makeApp({ $queryRaw: query })
 
     const response = await request(app).get('/api/matches/demo')
 
@@ -174,16 +162,14 @@ describe('match read APIs', () => {
     const first = inningsFixture({ number: 1, status: 'completed', completedAt })
     const second = inningsFixture({ number: 2, battingTeamId: 2, battingTeam: team(2, 'Australia', 'AUS'),
       status: 'completed', result: 'Match tied', completedAt })
-    const tx = {
-      match: { findUnique: vi.fn().mockResolvedValue(matchFixture({ status: 'completed' })) },
-      innings: { findMany: vi.fn().mockResolvedValue([second, first]) },
-    }
-    const { app } = makeApp(tx)
+    const match = matchFixture({ status: 'completed' })
+    const query = vi.fn().mockResolvedValue([{ ...match, innings: [second, first] }])
+    const { app } = makeApp({ $queryRaw: query })
 
     const response = await request(app).get('/api/matches/demo')
 
     expect(response.status).toBe(200)
-    expect(Date.parse(response.body.nextCycleAt) - completedAt.getTime()).toBeGreaterThanOrEqual(1_000)
+    expect(Date.parse(response.body.nextCycleAt) - completedAt.getTime()).toBeGreaterThanOrEqual(500)
     expect(Date.parse(response.body.nextCycleAt) - completedAt.getTime()).toBeLessThanOrEqual(3_000)
   })
 
@@ -191,11 +177,8 @@ describe('match read APIs', () => {
     const first = inningsFixture({ cycle: 4, number: 1, battingTeamId: 1, runs: 120, wickets: 5, legalBalls: 120, status: 'completed', result: 'Innings completed' })
     const second = inningsFixture({ cycle: 4, number: 2, battingTeamId: 2, runs: 101, wickets: 3, legalBalls: 80, target: 121, status: 'completed', result: 'Australia won by 7 wickets' })
     const match = matchFixture({ status: 'completed', currentCycle: 4, lastSeq: 333 })
-    const tx = {
-      match: { findUnique: vi.fn().mockResolvedValue(match) },
-      innings: { findMany: vi.fn().mockResolvedValue([second, first]) },
-    }
-    const { app } = makeApp(tx)
+    const query = vi.fn().mockResolvedValue([{ ...match, innings: [second, first] }])
+    const { app } = makeApp({ $queryRaw: query })
 
     const response = await request(app).get('/api/matches/demo')
 
@@ -227,11 +210,17 @@ describe('match read APIs', () => {
         { seq: 3, strikerId: 11, bowlerId: 21, batRuns: 1, extras: 1, extraType: 'no_ball', isLegal: false, isWicket: true },
       ],
     })
-    const tx = {
-      match: { findUnique: vi.fn().mockResolvedValue(match) },
-      innings: { findMany: vi.fn().mockResolvedValue([innings]) },
-    }
-    const { app } = makeApp(tx)
+    const query = vi.fn().mockResolvedValue([{
+      matchId: match.id,
+      teamAId: match.teamAId,
+      teamBId: match.teamBId,
+      status: match.status,
+      cycle: match.currentCycle,
+      lastSeq: match.lastSeq,
+      teams: [match.teamA, match.teamB],
+      innings: [innings],
+    }])
+    const { app, transaction } = makeApp({ $queryRaw: query })
 
     const response = await request(app).get('/api/matches/demo/scorecard')
 
@@ -253,26 +242,23 @@ describe('match read APIs', () => {
       wickets: 1,
       economy: 42,
     })
-    expect(tx.innings.findMany).toHaveBeenCalledWith(expect.objectContaining({
-      include: expect.objectContaining({ balls: { orderBy: { seq: 'asc' } } }),
-    }))
+    expect(query).toHaveBeenCalledOnce()
+    expect(transaction).not.toHaveBeenCalled()
   })
 
   it('returns ordered deliveries strictly after the requested sequence', async () => {
     const rows = [
-      { matchId: 'demo', seq: 3, cycle: 1, innings: { number: 1 }, overNumber: 1, ballNumber: 3,
+      { matchExists: true, matchId: 'demo', seq: 3, cycle: 1, innings: 1, overNumber: 1, ballNumber: 3,
         striker: { id: 11, name: 'Batter' }, nonStriker: { id: 12, name: 'Partner' }, bowler: { id: 21, name: 'Bowler' },
         batRuns: 2, extras: 0, extraType: null, isLegal: true, isWicket: false, inningsRuns: 6, inningsWickets: 0,
         legalBalls: 3, createdAt: date },
-      { matchId: 'demo', seq: 4, cycle: 1, innings: { number: 1 }, overNumber: 1, ballNumber: 4,
+      { matchExists: true, matchId: 'demo', seq: 4, cycle: 1, innings: 1, overNumber: 1, ballNumber: 4,
         striker: { id: 11, name: 'Batter' }, nonStriker: { id: 12, name: 'Partner' }, bowler: { id: 21, name: 'Bowler' },
         batRuns: 0, extras: 0, extraType: null, isLegal: true, isWicket: false, inningsRuns: 6, inningsWickets: 0,
         legalBalls: 4, createdAt: date },
     ]
-    const tx = {
-      match: { findUnique: vi.fn().mockResolvedValue({ id: 'demo' }) },
-      ball: { findMany: vi.fn().mockResolvedValue(rows) },
-    }
+    const query = vi.fn().mockResolvedValue(rows)
+    const tx = { $queryRaw: query }
     const { app } = makeApp(tx)
 
     const response = await request(app).get('/api/matches/demo/balls?since=2')
@@ -283,46 +269,41 @@ describe('match read APIs', () => {
       type: 'ball', matchId: 'demo', innings: 1, over: 1, ball: 3,
       batsman: { name: 'Batter' }, runs: 2, totalRuns: 6,
     })
-    expect(tx.ball.findMany).toHaveBeenCalledWith(expect.objectContaining({
-      where: { matchId: 'demo', seq: { gt: 2 } },
-      orderBy: { seq: 'asc' },
-    }))
+    expect(query).toHaveBeenCalledOnce()
   })
 
   it('defaults ball retrieval to sequence zero and returns an empty list for an empty history', async () => {
-    const tx = {
-      match: { findUnique: vi.fn().mockResolvedValue({ id: 'demo' }) },
-      ball: { findMany: vi.fn().mockResolvedValue([]) },
-    }
+    const query = vi.fn().mockResolvedValue([{ matchExists: true, seq: null }])
+    const tx = { $queryRaw: query }
     const { app } = makeApp(tx)
 
     const response = await request(app).get('/api/matches/demo/balls')
 
     expect(response.status).toBe(200)
     expect(response.body).toEqual({ balls: [] })
-    expect(tx.ball.findMany).toHaveBeenCalledWith(expect.objectContaining({
-      where: { matchId: 'demo', seq: { gt: 0 } },
-    }))
+    expect(query).toHaveBeenCalledOnce()
   })
 
   it.each(['-1', '1.2', 'abc', '2147483648'])('rejects invalid since value %s', async (since) => {
-    const tx = { match: { findUnique: vi.fn() }, ball: { findMany: vi.fn() } }
+    const query = vi.fn()
+    const tx = { $queryRaw: query }
     const { app } = makeApp(tx)
 
     const response = await request(app).get(`/api/matches/demo/balls?since=${since}`)
 
     expect(response.status).toBe(400)
     expect(response.body).toEqual({ error: 'since must be a non-negative integer' })
-    expect(tx.match.findUnique).not.toHaveBeenCalled()
+    expect(query).not.toHaveBeenCalled()
   })
 
   it('rejects repeated since parameters', async () => {
-    const tx = { match: { findUnique: vi.fn() }, ball: { findMany: vi.fn() } }
+    const query = vi.fn()
+    const tx = { $queryRaw: query }
     const { app } = makeApp(tx)
     const response = await request(app).get('/api/matches/demo/balls?since=1&since=2')
 
     expect(response.status).toBe(400)
-    expect(tx.match.findUnique).not.toHaveBeenCalled()
+    expect(query).not.toHaveBeenCalled()
   })
 
   it.each([
@@ -331,6 +312,7 @@ describe('match read APIs', () => {
     ['/api/matches/missing/balls?since=0', 'match'],
   ])('returns 404 when %s refers to a missing %s', async (path) => {
     const tx = {
+      $queryRaw: vi.fn().mockResolvedValue([]),
       match: { findUnique: vi.fn().mockResolvedValue(null) },
       innings: { findMany: vi.fn() },
       ball: { findMany: vi.fn() },
@@ -344,7 +326,7 @@ describe('match read APIs', () => {
   })
 
   it('turns database failures into the existing generic server error response', async () => {
-    const tx = { match: { findMany: vi.fn().mockRejectedValue(new Error('private database failure')) } }
+    const tx = { $queryRaw: vi.fn().mockRejectedValue(new Error('private database failure')) }
     const { app } = makeApp(tx)
 
     const response = await request(app).get('/api/matches')

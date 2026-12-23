@@ -2,6 +2,7 @@ import express from 'express'
 import cors from 'cors'
 import { getPrismaClient } from './db/client.js'
 import { errorHandler, HttpError } from './errors.js'
+import { diagnosticsMiddleware } from './diagnostics.js'
 import { createAuthRouter } from './routes/auth.js'
 import { createMatchRouter } from './routes/matches.js'
 
@@ -10,6 +11,7 @@ export function createApp({ prismaProvider = getPrismaClient, simulatorStarter }
   app.disable('x-powered-by')
   app.use(cors())
   app.use(express.json({ limit: '32kb' }))
+  app.use(diagnosticsMiddleware)
 
   app.get('/api/health', (_req, res) => res.json({ status: 'ok' }))
   app.use('/api/auth', createAuthRouter(prismaProvider))

@@ -1,4 +1,5 @@
 import { logSafeError } from './logging.js'
+import { logDiagnostic, safeErrorCategory } from './diagnostics.js'
 
 export class HttpError extends Error {
   constructor(status, message, details) {
@@ -13,7 +14,7 @@ export const asyncHandler = (handler) => (req, res, next) => {
   Promise.resolve(handler(req, res, next)).catch(next)
 }
 
-export function errorHandler(error, _req, res, _next) {
+export function errorHandler(error, req, res, _next) {
   if (error instanceof HttpError) {
     const body = { error: error.message }
     if (error.details) body.details = error.details
@@ -21,5 +22,21 @@ export function errorHandler(error, _req, res, _next) {
   }
 
   logSafeError('Unhandled API error', error)
+  const meta = error?.meta && typeof error.meta === 'object' ? error.meta : {}
+  const nestedDriver = meta.driverAdapterError && typeof meta.driverAdapterError === 'object' ? meta.driverAdapterError : {}
+  const nestedCause = nestedDriver.cause && typeof nestedDriver.cause === 'object' ? nestedDriver.cause : {}
+  const databaseCodeCandidate = [meta.code, meta.database_error_code, meta.db_error_code, nestedDriver.code, nestedCause.code, nestedCause.originalCode]
+    .find((value) => typeof value === 'string' && /^[0-9A-Z]{5}$/.test(value))
+  logDiagnostic({
+    event: 'http.error',
+    requestId: req?.diagnosticRequestId ?? null,
+    method: req?.method ?? null,
+    route: req ? `${req.baseUrl || ''}${req.route?.path || 'unmatched'}` : 'unknown',
+    prismaCode: typeof error?.code === 'string' ? error.code : null,
+    databaseCode: databaseCodeCandidate ?? null,
+    databaseErrorShape: Object.keys(meta).sort().join(',').slice(0, 160),
+    databasePosition: Number.isSafeInteger(Number(nestedCause.position)) ? Number(nestedCause.position) : null,
+    errorCategory: safeErrorCategory(error),
+  })
   return res.status(500).json({ error: 'Internal server error' })
 }

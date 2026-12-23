@@ -4,9 +4,11 @@ import { getPrismaClient } from '../db/client.js'
 import { serializeBallEvent } from './ballEvent.js'
 import { subscribeToBalls } from './ballBus.js'
 import { parseSequence } from './sequence.js'
+import { logDiagnostic, monotonicNow, monotonicNs, safeErrorCategory } from '../diagnostics.js'
 
 const MATCH_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/
 const REPLAY_BATCH_SIZE = 100
+const REPLAY_CACHE_EVENTS = 1_000
 
 function rejectUpgrade(socket, status, message) {
   if (socket.destroyed) return
@@ -72,10 +74,13 @@ export function createWebSocketHub({
   const wss = new WebSocketServer({ noServer: true, perMessageDeflate: false, maxPayload: 4 * 1024 })
   const clientsByMatch = new Map()
   const stateByClient = new WeakMap()
+  const matchHeads = new Map()
+  const headReads = new Map()
+  const recentEvents = new Map()
   let closed = false
   let closePromise
 
-  function detachState(state) {
+  function detachState(state, reason = 'disconnected') {
     if (state.closed) return
     state.closed = true
     state.phase = 'closed'
@@ -85,6 +90,51 @@ export function createWebSocketHub({
     const clients = clientsByMatch.get(state.matchId)
     clients?.delete(state)
     if (clients?.size === 0) clientsByMatch.delete(state.matchId)
+    logDiagnostic({
+      event: 'websocket.client_cleanup',
+      matchId: state.matchId,
+      connectedClients: clientsByMatch.get(state.matchId)?.size ?? 0,
+      reason,
+    })
+  }
+
+  function rememberCommittedEvent(event, payload) {
+    const head = matchHeads.get(event.matchId)
+    if (head && event.seq <= head.lastSeq) return
+    if (!head || event.seq > head.lastSeq) matchHeads.set(event.matchId, { id: event.matchId, lastSeq: event.seq })
+    const history = recentEvents.get(event.matchId) ?? []
+    history.push({ event, payload })
+    if (history.length > REPLAY_CACHE_EVENTS) history.splice(0, history.length - REPLAY_CACHE_EVENTS)
+    recentEvents.set(event.matchId, history)
+  }
+
+  async function readMatchHead(matchId) {
+    const cached = matchHeads.get(matchId)
+    if (cached) return cached
+    let pending = headReads.get(matchId)
+    if (!pending) {
+      pending = prismaProvider().match.findUnique({
+        where: { id: matchId },
+        select: { id: true, lastSeq: true },
+      }).then((match) => {
+        if (!match) return null
+        const observed = matchHeads.get(matchId)
+        const latest = { id: match.id, lastSeq: Math.max(match.lastSeq, observed?.lastSeq ?? 0) }
+        matchHeads.set(matchId, latest)
+        return latest
+      }).finally(() => headReads.delete(matchId))
+      headReads.set(matchId, pending)
+    }
+    return pending
+  }
+
+  function cachedReplay(matchId, since, headSeq) {
+    if (since === headSeq) return []
+    const history = recentEvents.get(matchId)
+    if (!history?.length || history[0].event.seq > since + 1 || history.at(-1).event.seq < headSeq) return null
+    const replay = history.filter(({ event }) => event.seq > since && event.seq <= headSeq)
+    if (replay.length !== headSeq - since || replay[0]?.event.seq !== since + 1 || replay.at(-1)?.event.seq !== headSeq) return null
+    return replay
   }
 
   function terminateState(state) {
@@ -209,6 +259,8 @@ export function createWebSocketHub({
 
   function broadcastBall(event) {
     if (closed || event?.type !== 'ball' || typeof event.matchId !== 'string' || !Number.isInteger(event.seq)) return
+    const startedAt = monotonicNow()
+    const startedAtNs = monotonicNs()
     let payload
     try {
       payload = JSON.stringify(event)
@@ -218,7 +270,17 @@ export function createWebSocketHub({
     }
 
     const clients = clientsByMatch.get(event.matchId)
-    if (!clients?.size) return
+    rememberCommittedEvent(event, payload)
+    if (!clients?.size) {
+      logDiagnostic({
+        event: 'websocket.broadcast', matchId: event.matchId, seq: event.seq, cycle: event.cycle,
+        innings: event.innings, connectedClients: 0, recipients: 0,
+        broadcastStartedAtNs: startedAtNs, broadcastCompletedAtNs: monotonicNs(),
+        durationMs: Number((monotonicNow() - startedAt).toFixed(2)),
+      })
+      return
+    }
+    let recipients = 0
     for (const state of [...clients]) {
       if (state.phase === 'live') {
         if (event.seq <= state.lastSentSeq) continue
@@ -229,11 +291,23 @@ export function createWebSocketHub({
           })
           continue
         }
-        if (sendFrameToClient(state, payload)) state.lastSentSeq = event.seq
+        if (sendFrameToClient(state, payload)) {
+          state.lastSentSeq = event.seq
+          recipients += 1
+        }
         continue
       }
-      if (state.phase === 'syncing') addBufferedEvent(state, event, payload)
+      if (state.phase === 'syncing' && !state.closed) {
+        addBufferedEvent(state, event, payload)
+        if (!state.closed) recipients += 1
+      }
     }
+    logDiagnostic({
+      event: 'websocket.broadcast', matchId: event.matchId, seq: event.seq, cycle: event.cycle,
+      innings: event.innings, connectedClients: clients.size, recipients,
+      broadcastStartedAtNs: startedAtNs, broadcastCompletedAtNs: monotonicNs(),
+      durationMs: Number((monotonicNow() - startedAt).toFixed(2)),
+    })
   }
 
   function discardCoveredBufferedEvents(state, headSeq) {
@@ -248,6 +322,26 @@ export function createWebSocketHub({
 
   async function replayHistory(state, headSeq) {
     let cursor = state.since
+    const cached = cachedReplay(state.matchId, cursor, headSeq)
+    if (cached !== null) {
+      for (const { event, payload } of cached) {
+        if (state.closed) return false
+        const expectedSeq = state.lastSentSeq + 1
+        if (event.seq !== expectedSeq) {
+          sendErrorAndClose(state, 'sequence_gap', 'A delivery sequence is missing; reconnect from the last processed sequence.', 1011, {
+            expectedSeq,
+            receivedSeq: event.seq,
+            headSeq,
+          })
+          return false
+        }
+        if (!await sendFrameWithBackpressure(state, payload)) return false
+        state.lastSentSeq = event.seq
+        cursor = event.seq
+        state.replayEvents += 1
+      }
+      return !state.closed && cursor === headSeq
+    }
     while (!state.closed && cursor < headSeq) {
       const page = await prismaProvider().ball.findMany({
         where: { matchId: state.matchId, seq: { gt: cursor, lte: headSeq } },
@@ -260,6 +354,7 @@ export function createWebSocketHub({
           bowler: { select: { id: true, name: true } },
         },
       })
+      state.replayBatchCount += 1
       if (state.closed) return false
       if (page.length === 0) {
         sendErrorAndClose(state, 'sequence_gap', 'Persisted delivery history has a missing sequence.', 1011, {
@@ -292,6 +387,7 @@ export function createWebSocketHub({
         if (!await sendFrameWithBackpressure(state, payload)) return false
         state.lastSentSeq = ball.seq
         cursor = ball.seq
+        state.replayEvents += 1
       }
     }
     return !state.closed
@@ -334,13 +430,13 @@ export function createWebSocketHub({
   }
 
   async function synchronizeClient(state) {
+    const replayStartedAt = monotonicNow()
     try {
       // The subscription is already registered and buffering before this
       // repeatable-read query establishes the replay high-water mark.
-      const match = await prismaProvider().$transaction((tx) => tx.match.findUnique({
-        where: { id: state.matchId },
-        select: { id: true, lastSeq: true },
-      }), { isolationLevel: 'RepeatableRead' })
+      // One SELECT establishes the replay high-water mark atomically; an
+      // interactive transaction here only added a second round trip/commit.
+      const match = await readMatchHead(state.matchId)
       if (state.closed) return
       if (!match) {
         sendErrorAndClose(state, 'match_not_found', 'Match not found.', 4404)
@@ -365,9 +461,21 @@ export function createWebSocketHub({
 
       if (!await replayHistory(state, match.lastSeq)) return
       if (!await drainBufferedEvents(state)) return
+      logDiagnostic({
+        event: 'websocket.replay_complete', matchId: state.matchId, since: state.since,
+        headSeq: state.lastSentSeq, count: state.replayEvents ?? 0,
+        batchSize: REPLAY_BATCH_SIZE, replayBatchCount: state.replayBatchCount ?? 0,
+        replayDurationMs: Number((monotonicNow() - replayStartedAt).toFixed(2)),
+      })
     } catch (error) {
       if (state.closed) return
       logSafeError('WebSocket replay failed', error)
+      logDiagnostic({
+        event: 'websocket.replay_failed', matchId: state.matchId,
+        since: state.since, prismaCode: typeof error?.code === 'string' ? error.code : null,
+        errorCategory: safeErrorCategory(error) ?? 'replay_error',
+        replayDurationMs: Number((monotonicNow() - replayStartedAt).toFixed(2)),
+      })
       sendErrorAndClose(state, 'replay_failed', 'Replay failed; reconnect from the last processed sequence.')
     }
   }
@@ -382,10 +490,7 @@ export function createWebSocketHub({
     void (async () => {
       let match
       try {
-        match = await prismaProvider().match.findUnique({
-          where: { id: subscription.matchId },
-          select: { id: true, lastSeq: true },
-        })
+        match = await readMatchHead(subscription.matchId)
       } catch (error) {
         logSafeError('WebSocket match lookup failed', error)
         rejectUpgrade(socket, 503, 'Match service unavailable')
@@ -431,18 +536,24 @@ export function createWebSocketHub({
       buffer: new Map(),
       bufferedBytes: 0,
       closed: false,
+      replayEvents: 0,
+      replayBatchCount: 0,
     }
     stateByClient.set(client, state)
     const clients = clientsByMatch.get(state.matchId) ?? new Set()
     clients.add(state)
     clientsByMatch.set(state.matchId, clients)
+    logDiagnostic({
+      event: 'websocket.client_connected', matchId: state.matchId, since: state.since,
+      connectedClients: clients.size,
+    })
 
     client.isAlive = true
     client.on('pong', () => { client.isAlive = true })
-    client.on('close', () => detachState(state))
+    client.on('close', () => detachState(state, 'peer_close'))
     client.on('error', (error) => {
       logSafeError('WebSocket client error', error)
-      detachState(state)
+      detachState(state, 'client_error')
     })
     client.on('message', () => {
       sendErrorAndClose(state, 'unsupported_message', 'Select a match with the matchId query parameter.', 1008)

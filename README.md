@@ -6,11 +6,11 @@ Krikbuzz Live is a cricket match centre project for **India AI Open 2026, Round 
 
 The project objective is to give fans one place to follow a cricket match as it happens: a current score, ball-by-ball updates, predictions, fan chat, and answers grounded in stored match data. The intended demo match ID is `demo`.
 
-The current implementation covers match listing, live score synchronization, scorecards, recent delivery history, reconnect recovery, next-over predictions with persisted settlement and match-scoped rankings, and match chat with reconnect recovery. The frontend includes fan sign-in/sign-up, prediction entry and history, a live leaderboard, and an admin moderation queue for chat messages that need review. Gemini automatically approves safe messages and blocks abusive ones; uncertain or unavailable classifications stay private for admin review. AI commentary, match Q&A, and deployment remain planned.
+The current implementation covers match listing, live score synchronization, scorecards, recent delivery history, reconnect recovery, next-over predictions with persisted settlement and match-scoped rankings, and match chat with reconnect recovery. The frontend includes fan sign-in/sign-up, prediction entry and history, a live leaderboard, and an admin moderation queue for chat messages that need review. Gemini automatically approves safe messages and blocks abusive ones; uncertain or unavailable classifications stay private for admin review. A separate free-only AI provider service foundation is implemented, but AI commentary and match Q&A remain planned and are not called by application flows.
 
 ## Contents
 
-[Overview](#project-overview-and-objective) · [Problem statement](#problem-statement-summary) · [Status](#current-development-status) · [Implemented features](#implemented-features) · [Technology](#technology-stack) · [Architecture](#high-level-system-architecture) · [Structure](#project-structure) · [Prerequisites](#prerequisites) · [Environment](#environment-variables) · [Installation](#local-installation) · [Database](#database-setup-migrations-and-seeding) · [Run](#run-the-apps) · [API](#api-endpoints) · [Testing](#testing) · [Security](#security-considerations) · [Limitations](#known-limitations-and-setup-dependencies) · [Roadmap](#upcoming-development-roadmap)
+[Overview](#project-overview-and-objective) · [Problem statement](#problem-statement-summary) · [Status](#current-development-status) · [Implemented features](#implemented-features) · [Technology](#technology-stack) · [Architecture](#high-level-system-architecture) · [Structure](#project-structure) · [Prerequisites](#prerequisites) · [Environment](#environment-variables) · [Free AI providers](#free-ai-provider-foundation) · [Installation](#local-installation) · [Database](#database-setup-migrations-and-seeding) · [Run](#run-the-apps) · [API](#api-endpoints) · [Testing](#testing) · [Security](#security-considerations) · [Limitations](#known-limitations-and-setup-dependencies) · [Roadmap](#upcoming-development-roadmap)
 
 ## Problem statement summary
 
@@ -21,8 +21,9 @@ The hackathon brief asks for a mobile-first cricket experience that fans can kee
 | Status | What is present |
 | --- | --- |
 | Implemented | Backend health, auth, match reads, scorecards, predictions, leaderboard, and moderated match chat; per-user chat rate limiting; same-server WebSocket broadcasting and ordered delivery replay; persisted match results and automatic cycle transition; API-backed match listing and detail; sequence-aware score, scorecard, delivery, and chat synchronization; reconnect recovery; responsive Midnight Teal UI with compact traditional scorecard tables and innings/cycle summaries. |
-| Automated checks | Frontend: 81 tests across 6 files. Backend: 122 tests across 12 files. Client lint and production build pass. Frontend requests use controlled transports; most backend unit/API tests mock Prisma. The opt-in chat and prediction verifications use temporary configured-database records. |
+| Automated checks | Frontend: 81 tests across 6 files (previous frontend phase). Backend: 133 tests across 13 files (latest full suite). Client lint and production build passed in the frontend phase. Frontend requests use controlled transports; most backend unit/API tests mock Prisma. The opt-in chat and prediction verifications use temporary configured-database records. |
 | Day 3 / Phase 3.8 | Prediction, leaderboard, fan chat, shared JWT session handling, and admin moderation integration are implemented. Automated suites and controlled live-database verifications pass; temporary prediction verification covers two innings and a new cycle. Browser-level cross-panel session and viewport checks remain outstanding. |
+| Day 4 / Phase 4.1 | Reusable free-only Groq/OpenRouter/Gemini AI service, provider configuration, sanitized catalog verification, bounded retries/cooldowns, and focused tests are implemented. The service is not yet called for commentary or Ask the Match. |
 | Backend stability | The final 375-request local REST run passed. A 50-client, 20-delivery WebSocket run preserved every event, but its p95 generation-to-receipt latency exceeded one second. Recent cadence diagnostics show occasional >3-second gaps during successful but slow database transactions. |
 | Phase 2.6 status | Remains open: the latest delivery sample did not meet the 3-second maximum, and the one-second 50-client delivery target is not established. Public-network latency and browser checks across all requested viewports remain unverified. |
 | Fixtures | Contract-shaped examples remain under `client/src/data/fixtures.js` for tests. The normal app does not fall back to fixtures when the backend is unavailable. |
@@ -63,6 +64,7 @@ The hackathon brief asks for a mobile-first cricket experience that fans can kee
 | Oxlint | Client lint command. There is no backend lint script. |
 | `ws` | WebSocket delivery transport attached to the existing HTTP server. |
 | `@google/genai` | Server-side Gemini chat moderation with a constrained safe/abusive/uncertain classification and bounded request timeout. |
+| Node.js Fetch API | Shared server-side Groq, OpenRouter, and Gemini text-generation adapter; no extra provider SDKs are required. |
 
 ## High-level system architecture
 
@@ -248,6 +250,15 @@ Copy the root `.env.example` to `server/.env` only if `server/.env` does not alr
 | `ADMIN_EMAIL` | For seeding | Email for the seeded admin account. |
 | `ADMIN_PASSWORD` | For seeding | Password for the seeded admin account. It is stored as an Argon2id hash. |
 | `GEMINI_API_KEY` | No | Server-only Google AI Studio key for chat moderation. If unset or Gemini is unavailable, new messages stay pending for admin review and are not public. Obtain a key from [Google AI Studio](https://aistudio.google.com/api-keys) and put it only in `server/.env`; never use a `VITE_` variable. The default moderation model is `gemini-helium`. |
+| `GROQ_API_KEY` | No | Server-only key for the reusable AI service. Obtain it from [Groq Console](https://console.groq.com/keys). |
+| `OPENROUTER_API_KEY` | No | Server-only alternative-provider key. Obtain it from [OpenRouter](https://openrouter.ai/settings/keys). Free variants are selected without paid fallbacks. |
+| `AI_PROVIDER` | No | Provider for future AI service calls: `groq` (default), `openrouter`, or `gemini`. This does not change the existing Gemini moderation configuration. |
+| `AI_MODEL` | No | Exact model ID. Defaults to `openai/gpt-oss-20b`; only the service allowlist, OpenRouter `:free` variants, and `openrouter/free` are accepted. |
+| `AI_TIMEOUT_MS` | No | Per-request timeout, default 8000 ms, bounded by the service to 60000 ms. |
+| `AI_MAX_RETRIES` | No | Retry count for transient timeout/503/network errors, default 1 and capped at 2. HTTP 429 is not retried; it sets a provider cooldown. |
+| `AI_RETRY_BASE_MS` | No | Exponential retry delay base, default 250 ms. |
+| `AI_COOLDOWN_MAX_MS` | No | Maximum provider cooldown from 429 or exhausted transient failures, default 60000 ms. |
+| `AI_PROVIDER_PROBE` | No | Set to `true` only when intentionally running one small text-generation probe with `verify:ai-providers`; it consumes provider quota. |
 | `VITE_API_BASE_URL` | No | Public API origin (scheme and host only) for deployments where frontend and backend use different origins. Leave blank for same-origin `/api` requests. Never put secrets here. |
 | `VITE_WS_BASE_URL` | No | Optional public WebSocket origin (scheme and host only). Leave blank to derive `ws://` or `wss://` from the API/page origin. Never put secrets here. |
 
@@ -258,6 +269,32 @@ For a split-origin deployment, copy `client/.env.example` to `client/.env.local`
 In the Supabase Dashboard, open the project’s **Connect** dialog and copy the connection strings there. Use the **Session pooler** string on port `5432` for `DATABASE_URL`. For `DIRECT_URL`, use the **Direct connection** string only when IPv6 or the IPv4 add-on is available; otherwise use the session-pooler string as well. Add `sslmode=verify-full&sslrootcert=certs/supabase-ca.crt` to both URLs. Download the root CA certificate under **Database Settings → SSL Configuration** and save it as `server/certs/supabase-ca.crt`; set `SUPABASE_CA_CERT_PATH=certs/supabase-ca.crt`. The Prisma `pg` adapter loads that certificate and sets `ssl.rejectUnauthorized` to `true`; do not disable certificate verification. Percent-encode reserved characters in the database password. Do not use the transaction pooler for this persistent Node.js backend. Supabase documents `verify-full` as requiring its CA certificate for certificate and hostname verification ([SSL configuration](https://supabase.com/docs/guides/database/connecting-to-postgres#ssl)).
 
 When diagnostics are enabled, the backend writes sanitized JSONL records to `server/logs/diagnostics.jsonl` when started from the `server/` directory. Records include only route templates, request IDs, timings, Prisma codes/categories, pool counts, match IDs and sequence metadata. They do not include SQL, query parameters, raw error messages, credentials, tokens or connection hosts. The file is local, created with owner-only permissions, and ignored by Git.
+
+## Free AI provider foundation
+
+`server/src/services/aiService.js` provides a reusable server-only text generation interface for Groq, OpenRouter, and Gemini. Phase 4.1 does not connect this service to commentary or Ask the Match; neither feature is implemented yet. Existing Gemini chat moderation remains separate and keeps its current fail-closed behavior.
+
+Select the provider with `AI_PROVIDER` and its exact model with `AI_MODEL`. Groq accepts only the explicit free-plan chat IDs `openai/gpt-oss-20b` and `openai/gpt-oss-120b`; OpenRouter accepts the free-only `openrouter/free` router or a model ID ending in `:free`; Gemini accepts only `gemini-helium` and `gemini-3.8-flash`. The service sends no paid fallback list. Provider calls use server-side keys, a bounded timeout, at most two transient retries, 429 cooldowns, safe response parsing, and in-memory request/token/quota-header counters. Those counters reset when the process restarts. AI calls are not invoked by the simulator, delivery transactions, or WebSocket broadcaster.
+
+Check current model availability without generating text:
+
+```bash
+(cd server && npm run verify:ai-providers)
+```
+
+For one minimal text request to the configured provider, explicitly opt in:
+
+```bash
+(cd server && AI_PROVIDER_PROBE=true npm run verify:ai-providers)
+```
+
+The probe consumes provider quota. The script prints public model IDs and sanitized statuses/latencies only; it does not print keys or provider response bodies.
+
+Provider limits are account-dependent and can change. As checked on 2026-12-24, Groq's Free Plan table listed `openai/gpt-oss-20b` and `openai/gpt-oss-120b` at 10 RPM, 100 RPD, 8K TPM, and 200K TPD; Groq says the account Limits page is authoritative and headers report remaining quota ([models](https://console.groq.com/docs/models), [rate limits](https://console.groq.com/docs/rate-limits)). OpenRouter's free `:free` variants are documented at 20 RPM and 50 requests/day without qualifying purchased credits; failed attempts count, and usage remains model-priced at $0 ([free model FAQ](https://openrouter.ai/collections/free-models), [free router](https://openrouter.ai/docs/cookbook/get-started/free-models-router-playground)). Gemini free-tier quotas vary by model and project; the configured-key catalog confirms model IDs, not remaining quota or free-tier eligibility, so check the [current model pricing](https://ai.google.dev/gemini-api/docs/pricing) and [rate limits](https://ai.google.dev/gemini-api/docs/rate-limits). No fixed provider SLA is assumed.
+
+The service restricts model IDs to each provider's documented free offering, but provider APIs do not expose a reliable cross-provider billing-tier check. To guarantee zero-cost inference, keep the Groq organization and Gemini project on their free tiers; an account upgrade can make the same model ID billable. OpenRouter `:free` variants and its free router are explicitly zero-priced. The verifier discovers IDs and current metadata but does not inspect billing settings.
+
+Configured-key discovery on 2026-12-24 returned HTTP 200 from all three model catalogs. Groq listed both allowlisted IDs; one minimal `openai/gpt-oss-20b` generation returned HTTP 200 in 605 ms. The OpenRouter catalog exposed 14 zero-price `:free` entries; a single minimal request to one listed free variant returned HTTP 429 in 763 ms, so no second attempt was made. Gemini listed `gemini-helium` and `gemini-3.8-flash`; the existing `gemini-helium` moderation success evidence was reused and no extra Gemini generation request was sent in this phase. These are point-in-time provider checks, not availability guarantees.
 
 ## Local installation
 
@@ -459,7 +496,7 @@ Automated backend tests cover moderation authorization, message validation/rate 
 
 ### Day 3 / Phase 3.8 verification
 
-Backend tests passed (**122 tests across 12 files**); frontend tests passed (**81 tests across 6 files**); client lint and production build passed. `verify:chat-db` passed against Supabase, including account normalization, shared fan/admin bearer-token authorization, rate limiting, private pending messages, and admin approval/rejection. `verify:predictions-db` passed against a temporary match: a signup-issued fan token accessed both prediction and chat routes; a pending chat message stayed out of public history; prediction locking and settlement held; prediction history and leaderboard totals remained correct across first-to-second innings and cycle 2; and each settled over produced an ordered live `leaderboard_update`. The script removed its temporary match and four users. Existing Gemini live evidence was reused; its verification was not rerun in this phase.
+Backend tests passed (**133 tests across 13 files** in the latest Phase 4.1 run); frontend tests passed (**81 tests across 6 files** in the previous frontend phase); client lint and production build passed in that frontend phase. The backend suite includes the AI provider adapter tests. `verify:chat-db` passed against Supabase, including account normalization, shared fan/admin bearer-token authorization, rate limiting, private pending messages, and admin approval/rejection. `verify:predictions-db` passed against a temporary match: a signup-issued fan token accessed both prediction and chat routes; a pending chat message stayed out of public history; prediction locking and settlement held; prediction history and leaderboard totals remained correct across first-to-second innings and cycle 2; and each settled over produced an ordered live `leaderboard_update`. The script removed its temporary match and four users. Existing Gemini live moderation evidence was reused; its verification was not repeated in Phase 4.1.
 
 The browser cross-panel session flow and desktop/mobile viewports were not manually exercised in this run. The container has no configured browser automation harness, and the application backend was not running; no simulator was started for this check. Existing component and sync tests cover loading, empty, error, pending, locked/disabled, reconnect, deduplication, and innings/cycle state. A live test that proves persisted score advancement while prediction/chat/moderation requests overlap remains outstanding.
 

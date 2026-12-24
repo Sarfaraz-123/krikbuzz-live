@@ -96,10 +96,43 @@ function patchScorecard(scorecard, event) {
 
 function mergeBalls(current, incoming, limit = RECENT_BALL_COUNT) {
   const bySeq = new Map(current.map((event) => [`${event.matchId}:${event.seq}`, event]))
-  for (const event of incoming) bySeq.set(`${event.matchId}:${event.seq}`, event)
+  for (const event of incoming) {
+    const key = `${event.matchId}:${event.seq}`
+    const previous = bySeq.get(key)
+    const merged = { ...previous, ...event }
+    for (const field of ['commentary', 'commentarySource', 'commentaryFallbackReason', 'commentaryGeneratedAt']) {
+      if ((event[field] === undefined || event[field] === null) && previous?.[field] != null) merged[field] = previous[field]
+    }
+    if (merged.commentarySource) merged.commentaryPending = false
+    bySeq.set(key, merged)
+  }
   return [...bySeq.values()]
     .sort((left, right) => left.seq - right.seq)
     .slice(-limit)
+}
+
+function validCommentaryUpdate(frame, matchId) {
+  const item = frame?.commentary
+  return Boolean(frame?.type === 'commentary_update' && frame.matchId === matchId && Number.isSafeInteger(frame.seq) && frame.seq > 0 &&
+    Number.isSafeInteger(frame.cycle) && frame.cycle > 0 && Number.isSafeInteger(frame.innings) && frame.innings > 0 &&
+    Number.isSafeInteger(frame.over) && frame.over > 0 && Number.isSafeInteger(frame.ball) && frame.ball > 0 &&
+    typeof item?.text === 'string' && item.text.trim().length > 0 && item.text.length <= 180 &&
+    ['ai', 'fallback'].includes(item.source) &&
+    (item.source === 'ai' ? item.fallbackReason === null : typeof item.fallbackReason === 'string') &&
+    typeof item.generatedAt === 'string' && Number.isFinite(Date.parse(item.generatedAt)))
+}
+
+function applyCommentary(ball, frame) {
+  if (!ball || ball.matchId !== frame.matchId || ball.seq !== frame.seq || ball.cycle !== frame.cycle ||
+    ball.innings !== frame.innings || ball.over !== frame.over || ball.ball !== frame.ball) return ball
+  return {
+    ...ball,
+    commentary: frame.commentary.text,
+    commentarySource: frame.commentary.source,
+    commentaryFallbackReason: frame.commentary.fallbackReason,
+    commentaryGeneratedAt: frame.commentary.generatedAt,
+    commentaryPending: false,
+  }
 }
 
 function validChatMessage(message, matchId) {
@@ -138,6 +171,7 @@ export class MatchSyncSession {
     this.scorecardWatermark = null
     this.listeners = new Set()
     this.chatListeners = new Set()
+    this.pendingCommentaries = new Map()
     this.state = {
       status: 'loading',
       match: null,
@@ -227,7 +261,16 @@ export class MatchSyncSession {
     this.publish({ historyLoading: true, historyError: null })
     try {
       const balls = await this.api.getBalls(this.matchId, since, { signal: this.abortController.signal })
-      if (this.isCurrent(epoch)) this.publish({ balls: mergeBalls(this.state.balls, balls), historyError: null })
+      if (this.isCurrent(epoch)) {
+        const merged = mergeBalls(this.state.balls, balls)
+        const decorated = merged.map((ball) => {
+          const frame = this.pendingCommentaries.get(ball.seq)
+          if (!frame) return ball
+          this.pendingCommentaries.delete(ball.seq)
+          return applyCommentary(ball, frame)
+        })
+        this.publish({ balls: decorated, historyError: null })
+      }
     } catch (error) {
       if (this.isCurrent(epoch) && error?.name !== 'AbortError') this.publish({ historyError: error })
     } finally {
@@ -244,9 +287,10 @@ export class MatchSyncSession {
     this.connection = this.connectionFactory({
       matchId: this.matchId,
       since,
-      urlFactory: (matchId, cursor) => this.webSocketUrl(matchId, cursor),
+      commentarySince: () => this.commentaryReplayFloor(),
+      urlFactory: (matchId, cursor, commentarySince) => this.webSocketUrl(matchId, cursor, commentarySince),
       WebSocketImpl: this.WebSocketImpl,
-      onBall: (event) => this.applyDelivery(event, epoch),
+      onBall: (event, deliveryInfo) => this.applyDelivery(event, epoch, deliveryInfo),
       onMessage: (frame) => this.onFrame(frame, epoch),
       onError: (error) => this.onConnectionError(error, epoch),
       onStateChange: ({ state }) => {
@@ -266,6 +310,10 @@ export class MatchSyncSession {
     if (frame.type === 'leaderboard_update' && frame.matchId === this.matchId) {
       this.publish({ leaderboardUpdate: frame })
     }
+    if (frame.type === 'commentary_update') this.applyCommentaryUpdate(frame)
+    if (frame.type === 'commentary_sync_error' && frame.matchId === this.matchId && validSeq(this.historySince)) {
+      void this.loadHistory(this.historySince, epoch)
+    }
     if (frame.type === 'error') {
       const error = new Error(frame.message || 'The live connection reported an error.')
       error.code = frame.code
@@ -277,6 +325,33 @@ export class MatchSyncSession {
         if (this.isCurrent(epoch) && error?.name !== 'AbortError') this.publish({ error })
       })
     }
+  }
+
+  commentaryReplayFloor() {
+    const earliestVisible = this.state.balls[0]?.seq
+    return Number.isSafeInteger(earliestVisible)
+      ? Math.max(0, earliestVisible - 1)
+      : Math.max(0, this.streamCursor - RECENT_BALL_COUNT)
+  }
+
+  applyCommentaryUpdate(frame) {
+    if (!validCommentaryUpdate(frame, this.matchId)) return false
+    const existing = this.state.balls.find((ball) => ball.seq === frame.seq)
+    if (existing) {
+      if (existing.cycle !== frame.cycle || existing.innings !== frame.innings || existing.over !== frame.over || existing.ball !== frame.ball) return false
+      if (existing.commentary === frame.commentary.text && existing.commentarySource === frame.commentary.source) return true
+      this.publish({ balls: mergeBalls(this.state.balls, [applyCommentary(existing, frame)]) })
+      return true
+    }
+
+    const earliestVisible = this.state.balls[0]?.seq
+    if (Number.isSafeInteger(earliestVisible) && frame.seq < earliestVisible) return false
+    this.pendingCommentaries.set(frame.seq, frame)
+    while (this.pendingCommentaries.size > RECENT_BALL_COUNT * 2) {
+      const oldest = Math.min(...this.pendingCommentaries.keys())
+      this.pendingCommentaries.delete(oldest)
+    }
+    return true
   }
 
   onConnectionError(error, epoch) {
@@ -346,7 +421,7 @@ export class MatchSyncSession {
     }
   }
 
-  async applyDelivery(event, epoch) {
+  async applyDelivery(event, epoch, deliveryInfo) {
     if (!this.isCurrent(epoch)) return
     if (!validDelivery(event, this.matchId)) throw new Error('Received a malformed delivery event.')
     if (event.seq > this.streamCursor && event.seq !== this.streamCursor + 1) throw new Error(`Delivery gap: expected ${this.streamCursor + 1}, received ${event.seq}.`)
@@ -365,13 +440,22 @@ export class MatchSyncSession {
     }
 
     this.streamCursor = Math.max(this.streamCursor, event.seq)
+    const pendingCommentary = this.pendingCommentaries.get(event.seq)
+    const previousBall = this.state.balls.find((ball) => ball.matchId === event.matchId && ball.seq === event.seq)
+    const commentaryAlreadyAvailable = Boolean(event.commentarySource || previousBall?.commentarySource)
+    const appliedEvent = pendingCommentary
+      ? applyCommentary(event, pendingCommentary)
+      : deliveryInfo?.isReplay === false && !commentaryAlreadyAvailable
+        ? { ...event, commentaryPending: true }
+        : event
+    if (pendingCommentary) this.pendingCommentaries.delete(event.seq)
     this.publish({
       match,
       scorecard,
       matchWatermark: this.matchWatermark,
       scorecardWatermark: this.scorecardWatermark,
       streamCursor: this.streamCursor,
-      balls: mergeBalls(this.state.balls, [event]),
+      balls: mergeBalls(this.state.balls, [appliedEvent]),
       historyError: null,
     })
   }
@@ -396,6 +480,7 @@ export class MatchSyncSession {
     this.connection?.stop()
     this.connection = null
     this.refreshPromise = null
+    this.pendingCommentaries.clear()
     this.publish({ status: 'disconnected', historyLoading: false })
   }
 }

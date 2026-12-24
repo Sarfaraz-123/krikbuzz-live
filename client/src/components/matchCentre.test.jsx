@@ -112,6 +112,20 @@ describe('match-centre presentation', () => {
     expect(html).toContain('aria-valuenow="142"')
   })
 
+  it('shows a pending marker only until commentary is attached to a delivery', () => {
+    const base = demoBalls[0]
+    const pending = { ...base, commentary: null, commentarySource: null, commentaryPending: true }
+    const settled = { ...pending, commentary: 'Steve Smith scores a single off Jasprit Bumrah.', commentarySource: 'ai', commentaryPending: false }
+    const pendingHtml = render(<DeliveryFeed balls={[pending]} match={demoMatch} />)
+    const settledHtml = render(<DeliveryFeed balls={[settled]} match={demoMatch} />)
+
+    expect(pendingHtml).toContain('Commentary pending…')
+    expect(pendingHtml).toContain('Newest first')
+    expect(pendingHtml).toContain('Ball-by-ball')
+    expect(settledHtml).toContain('AI commentary')
+    expect(settledHtml).not.toContain('Commentary pending…')
+  })
+
   it('renders accessible batting and bowling tables without inventing dismissals', () => {
     const html = render(<Scorecard scorecard={demoScorecard} />)
     expect(html).toContain('<table')
@@ -165,6 +179,18 @@ describe('match-centre presentation', () => {
     expect(html).toContain('Wicket')
     expect(html).toContain('Steve Smith')
     expect(html).toContain('data-seq="141"')
+  })
+
+  it('renders persisted AI and deterministic fallback commentary with source labels', () => {
+    const deliveries = [
+      { ...demoBalls[0], commentary: 'A single.', commentarySource: 'ai', commentaryFallbackReason: null },
+      { ...demoBalls[1], commentary: 'A dot ball.', commentarySource: 'fallback', commentaryFallbackReason: 'quota_exhausted' },
+    ]
+    const html = render(<DeliveryFeed balls={deliveries} />)
+    expect(html).toContain('A single.')
+    expect(html).toContain('AI commentary')
+    expect(html).toContain('A dot ball.')
+    expect(html).toContain('Data-based fallback')
   })
 
   it('uses consistent semantic delivery indicators and preserves combined extra, run, and wicket information', () => {

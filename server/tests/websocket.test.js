@@ -5,6 +5,7 @@ import request from 'supertest'
 import WebSocket from 'ws'
 import { createApp } from '../src/app.js'
 import { publishBall, publishMatchEvent } from '../src/services/ballBus.js'
+import { publishCommentary } from '../src/services/commentaryBus.js'
 import { serializeBallEvent } from '../src/services/ballEvent.js'
 import { createWebSocketHub } from '../src/services/websocketHub.js'
 
@@ -131,6 +132,7 @@ async function startHarness({
   ballRows = [],
   preflightLookup,
   findBalls,
+  findCommentaryRows,
   subscribe,
   ...hubOptions
 } = {}) {
@@ -139,6 +141,11 @@ async function startHarness({
   const queryBalls = findBalls ?? (async ({ where, take }) => ballRows
     .filter((ball) => ball.matchId === where.matchId && ball.seq > where.seq.gt && ball.seq <= (where.seq.lte ?? Infinity))
     .sort((a, b) => a.seq - b.seq)
+    .slice(0, take))
+  const queryCommentaryRows = findCommentaryRows ?? (async ({ where, take }) => ballRows
+    .filter((ball) => ball.matchId === where.matchId && ball.seq > where.seq.gt && ball.seq <= where.seq.lte &&
+      typeof ball.commentary === 'string' && ball.commentarySource)
+    .sort((a, b) => b.seq - a.seq)
     .slice(0, take))
 
   const prismaProvider = () => ({
@@ -150,7 +157,7 @@ async function startHarness({
       ballNumber: ball.ballNumber,
     })),
     match: { findUnique: ({ where }) => lookupBeforeUpgrade(where.id) },
-    ball: { findMany: queryBalls },
+    ball: { findMany: (query) => query.where.commentarySource ? queryCommentaryRows(query) : queryBalls(query) },
     $transaction: (callback, _options) => callback({
       match: { findUnique: ({ where }) => lookupBoundary(where.id) },
       ball: { findMany: queryBalls },
@@ -687,7 +694,13 @@ describe('WebSocket replay and live delivery hub', () => {
 
     expect(restResponse.status).toBe(200)
     expect(replayEvent).toEqual(serializeBallEvent(row))
-    expect(restResponse.body.balls[0]).toEqual(replayEvent)
+    expect(restResponse.body.balls[0]).toEqual({
+      ...replayEvent,
+      commentary: null,
+      commentarySource: null,
+      commentaryFallbackReason: null,
+      commentaryGeneratedAt: null,
+    })
     socket.close()
   })
 
@@ -774,6 +787,57 @@ describe('WebSocket replay and live delivery hub', () => {
     await waitForClientCount(hub, 'demo', 1)
     failing.socket.terminate()
     healthy.socket.terminate()
+  })
+
+  it('recovers stored commentary from its own cursor after delivery synchronization', async () => {
+    const row = {
+      ...persistedBall('demo', 4),
+      commentary: 'Four for Batter.', commentarySource: 'fallback', commentaryFallbackReason: 'quota_exhausted',
+      commentaryGeneratedAt: new Date('2026-12-24T12:00:00.000Z'),
+    }
+    const { url } = await startHarness({ matchStates: { demo: 4 }, ballRows: [row] })
+    const { socket, messages } = await connectAndSync(`${url}/ws?matchId=demo&since=4&commentarySince=2`)
+    expect(messages).toEqual([{ type: 'sync_complete', matchId: 'demo', lastSeq: 4 }])
+
+    await expect(nextMessage(socket)).resolves.toEqual({
+      type: 'commentary_update', matchId: 'demo', seq: 4, cycle: 1, innings: 1, over: 1, ball: 4,
+      commentary: {
+        text: 'Four for Batter.', source: 'fallback', fallbackReason: 'quota_exhausted',
+        generatedAt: '2026-12-24T12:00:00.000Z',
+      },
+    })
+    socket.close()
+  })
+
+  it('rejects malformed commentary cursors and keeps commentary match-scoped', async () => {
+    const { url } = await startHarness({ matchStates: { demo: 0, other: 0 } })
+    await expect(rejectedStatus(`${url}/ws?matchId=demo&since=0&commentarySince=-1`)).resolves.toBe(400)
+    const demo = await connectAndSync(`${url}/ws?matchId=demo&since=0&commentarySince=0`)
+    const other = await connectAndSync(`${url}/ws?matchId=other&since=0&commentarySince=0`)
+    const event = {
+      type: 'commentary_update', matchId: 'demo', seq: 1, cycle: 1, innings: 1, over: 1, ball: 1,
+      commentary: { text: 'A single.', source: 'ai', fallbackReason: null, generatedAt: '2026-12-24T12:00:00.000Z' },
+    }
+    publishCommentary({ type: 'commentary', ...event.commentary, matchId: 'demo', seq: 1, cycle: 1, innings: 1, over: 1, ball: 1 })
+    await expect(noMessageWithin(demo.socket)).resolves.toBe(true)
+    publishMatchEvent(event)
+    await expect(nextMessage(demo.socket)).resolves.toMatchObject({ type: 'commentary_update', matchId: 'demo', seq: 1 })
+    await expect(noMessageWithin(other.socket)).resolves.toBe(true)
+    demo.socket.close()
+    other.socket.close()
+  })
+
+  it('broadcasts commentary independently and does not advance delivery replay state', async () => {
+    const { url } = await startHarness({ matchStates: { demo: 0 } })
+    const { socket } = await connectAndSync(`${url}/ws?matchId=demo&since=0&commentarySince=0`)
+    publishMatchEvent({
+      type: 'commentary_update', matchId: 'demo', seq: 1, cycle: 1, innings: 1, over: 1, ball: 1,
+      commentary: { text: 'A single.', source: 'ai', fallbackReason: null, generatedAt: '2026-12-24T12:00:00.000Z' },
+    })
+    await expect(nextMessage(socket)).resolves.toMatchObject({ type: 'commentary_update', seq: 1 })
+    publishBall(liveEvent('demo', 1))
+    await expect(nextMessage(socket)).resolves.toEqual(liveEvent('demo', 1))
+    socket.close()
   })
 
   it('allows importing the server entrypoint without starting a listener or simulator', async () => {

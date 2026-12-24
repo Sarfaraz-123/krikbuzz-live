@@ -6,7 +6,7 @@ Krikbuzz Live is a cricket match centre project for **India AI Open 2026, Round 
 
 The project objective is to give fans one place to follow a cricket match as it happens: a current score, ball-by-ball updates, predictions, fan chat, and answers grounded in stored match data. The intended demo match ID is `demo`.
 
-The current implementation covers match listing, live score synchronization, scorecards, recent delivery history, reconnect recovery, next-over predictions with persisted settlement and match-scoped rankings, and match chat with reconnect recovery. The frontend includes fan sign-in/sign-up, prediction entry and history, a live leaderboard, and an admin moderation queue for chat messages that need review. Gemini automatically approves safe messages and blocks abusive ones; uncertain or unavailable classifications stay private for admin review. A separate free-only AI provider service foundation is implemented, but AI commentary and match Q&A remain planned and are not called by application flows.
+The current implementation covers match listing, live score synchronization, scorecards, recent delivery history, reconnect recovery, next-over predictions with persisted settlement and match-scoped rankings, and match chat with reconnect recovery. The frontend includes fan sign-in/sign-up, prediction entry and history, a live leaderboard, an admin moderation queue, and persisted grounded commentary in the ball-by-ball feed. Gemini automatically approves safe messages and blocks abusive ones; uncertain or unavailable classifications stay private for admin review. Match Q&A is not implemented.
 
 ## Contents
 
@@ -21,9 +21,11 @@ The hackathon brief asks for a mobile-first cricket experience that fans can kee
 | Status | What is present |
 | --- | --- |
 | Implemented | Backend health, auth, match reads, scorecards, predictions, leaderboard, and moderated match chat; per-user chat rate limiting; same-server WebSocket broadcasting and ordered delivery replay; persisted match results and automatic cycle transition; API-backed match listing and detail; sequence-aware score, scorecard, delivery, and chat synchronization; reconnect recovery; responsive Midnight Teal UI with compact traditional scorecard tables and innings/cycle summaries. |
-| Automated checks | Frontend: 81 tests across 6 files (previous frontend phase). Backend: 133 tests across 13 files (latest full suite). Client lint and production build passed in the frontend phase. Frontend requests use controlled transports; most backend unit/API tests mock Prisma. The opt-in chat and prediction verifications use temporary configured-database records. |
+| Automated checks | Backend: 155 tests across 15 files. Frontend: 85 tests across 6 files. Client lint and production build pass. Frontend requests use controlled transports; most backend unit/API tests mock Prisma. The opt-in chat and prediction verifications use temporary configured-database records. |
 | Day 3 / Phase 3.8 | Prediction, leaderboard, fan chat, shared JWT session handling, and admin moderation integration are implemented. Automated suites and controlled live-database verifications pass; temporary prediction verification covers two innings and a new cycle. Browser-level cross-panel session and viewport checks remain outstanding. |
-| Day 4 / Phase 4.1 | Reusable free-only Groq/OpenRouter/Gemini AI service, provider configuration, sanitized catalog verification, bounded retries/cooldowns, and focused tests are implemented. The service is not yet called for commentary or Ask the Match. |
+| Day 4 / Phase 4.1 | Reusable free-only Groq/OpenRouter/Gemini AI service, provider configuration, sanitized catalog verification, bounded retries/cooldowns, and focused tests are implemented. |
+| Day 4 / Phase 4.2 | Non-blocking, bounded per-delivery commentary generation is wired after commit and score broadcast. Groq is primary, OpenRouter is fallback, unsafe or failed generations use deterministic stored-data commentary. Results are available on an in-process bus; persistence, WebSocket delivery, UI, and Ask the Match remain out of scope. |
+| Day 4 / Phase 4.3 | Commentary is persisted idempotently on `Ball`, delivered through separate `commentary_update` frames with bounded reconnect recovery, and shown in the existing Commentary tab. Startup recovery scans a bounded recent set of unfinished deliveries. |
 | Backend stability | The final 375-request local REST run passed. A 50-client, 20-delivery WebSocket run preserved every event, but its p95 generation-to-receipt latency exceeded one second. Recent cadence diagnostics show occasional >3-second gaps during successful but slow database transactions. |
 | Phase 2.6 status | Remains open: the latest delivery sample did not meet the 3-second maximum, and the one-second 50-client delivery target is not established. Public-network latency and browser checks across all requested viewports remain unverified. |
 | Fixtures | Contract-shaped examples remain under `client/src/data/fixtures.js` for tests. The normal app does not fall back to fixtures when the backend is unavailable. |
@@ -259,6 +261,13 @@ Copy the root `.env.example` to `server/.env` only if `server/.env` does not alr
 | `AI_RETRY_BASE_MS` | No | Exponential retry delay base, default 250 ms. |
 | `AI_COOLDOWN_MAX_MS` | No | Maximum provider cooldown from 429 or exhausted transient failures, default 60000 ms. |
 | `AI_PROVIDER_PROBE` | No | Set to `true` only when intentionally running one small text-generation probe with `verify:ai-providers`; it consumes provider quota. |
+| `AI_COMMENTARY_GROQ_MODEL` | No | Groq primary model for Phase 4.2 commentary, default `openai/gpt-oss-20b`. |
+| `AI_COMMENTARY_OPENROUTER_MODEL` | No | OpenRouter free fallback model, default `openrouter/free`. |
+| `AI_COMMENTARY_BATCH_SIZE` | No | Maximum deliveries per AI request, default 3 (bounded to 1–20). |
+| `AI_COMMENTARY_FLUSH_MS` | No | Maximum queue wait before a partial batch is generated, default 1000 ms (bounded to 0–30000). |
+| `AI_COMMENTARY_CONCURRENCY` | No | Concurrent AI batches, default 1 (bounded to 1–8). |
+| `AI_COMMENTARY_QUEUE_CAPACITY` | No | Pending plus in-flight delivery capacity, default 100 (bounded to 1–5000); overflow immediately uses a deterministic line. |
+| `AI_COMMENTARY_RECOVERY_LIMIT` | No | Maximum unfinished recent deliveries considered at process startup/recovery, default 6 and capped at 500; no full-history backfill. |
 | `VITE_API_BASE_URL` | No | Public API origin (scheme and host only) for deployments where frontend and backend use different origins. Leave blank for same-origin `/api` requests. Never put secrets here. |
 | `VITE_WS_BASE_URL` | No | Optional public WebSocket origin (scheme and host only). Leave blank to derive `ws://` or `wss://` from the API/page origin. Never put secrets here. |
 
@@ -272,9 +281,43 @@ When diagnostics are enabled, the backend writes sanitized JSONL records to `ser
 
 ## Free AI provider foundation
 
-`server/src/services/aiService.js` provides a reusable server-only text generation interface for Groq, OpenRouter, and Gemini. Phase 4.1 does not connect this service to commentary or Ask the Match; neither feature is implemented yet. Existing Gemini chat moderation remains separate and keeps its current fail-closed behavior.
+`server/src/services/aiService.js` provides a reusable server-only text generation interface for Groq, OpenRouter, and Gemini. Phase 4.2 uses Groq first and the OpenRouter free router as fallback for commentary; the general configurable provider interface remains available for future consumers. Gemini is not called by commentary, preserving its chat moderation quota. Ask the Match is not implemented. Existing Gemini moderation remains separate and keeps its current fail-closed behavior.
 
-Select the provider with `AI_PROVIDER` and its exact model with `AI_MODEL`. Groq accepts only the explicit free-plan chat IDs `openai/gpt-oss-20b` and `openai/gpt-oss-120b`; OpenRouter accepts the free-only `openrouter/free` router or a model ID ending in `:free`; Gemini accepts only `gemini-helium` and `gemini-3.8-flash`. The service sends no paid fallback list. Provider calls use server-side keys, a bounded timeout, at most two transient retries, 429 cooldowns, safe response parsing, and in-memory request/token/quota-header counters. Those counters reset when the process restarts. AI calls are not invoked by the simulator, delivery transactions, or WebSocket broadcaster.
+For general future AI calls, select the provider with `AI_PROVIDER` and its exact model with `AI_MODEL`. Groq accepts only the explicit free-plan chat IDs `openai/gpt-oss-20b` and `openai/gpt-oss-120b`; OpenRouter accepts the free-only `openrouter/free` router or a model ID ending in `:free`; Gemini accepts only `gemini-helium` and `gemini-3.8-flash`. The service sends no paid fallback list. Provider calls use server-side keys, a bounded timeout, at most two transient retries, 429 cooldowns, safe response parsing, and in-memory request/token/quota-header counters. Those counters reset when the process restarts.
+
+### Phase 4.2 commentary pipeline
+
+After a persisted ball transaction commits, the existing score event is broadcast first. A microtask then enqueues the serialized event into an in-process bounded queue; the simulator does not await queueing or generation, and generation runs outside database transactions. Queue defaults are batches of 3, 1000 ms flush timeout, 1 concurrent batch, and 100 queued/in-flight deliveries. All are configurable through the `AI_COMMENTARY_*` variables above.
+
+Each prompt contains only that batch's stored ball fields: match/cycle/innings/sequence, over and ball, batter/bowler, bat runs, extras/type, wicket/legal flags, and persisted innings totals. The provider must return a JSON object with exactly one line keyed to each `seq`. The service rejects duplicate/unknown sequence mappings, falls back for missing/malformed output, and validates generated text against the recorded run/extras/wicket outcome. Numeric scores, names other than the event's batter/bowler, shot/direction claims, and unsupported dismissal wording fail validation. Provider outages, quota/cooldown, invalid results, and queue overflow produce deterministic commentary from the persisted fields with a distinct `fallbackReason`.
+
+Validated results are published on a separate in-process `commentaryBus` as `{ type: "commentary", matchId, seq, cycle, innings, over, ball, text, source, fallbackReason, createdAt }`. The persistence subscriber writes `Ball.commentary` and source metadata with an idempotent guarded update; it emits a WebSocket event only after the write succeeds. On startup, it scans at most `AI_COMMENTARY_RECOVERY_LIMIT` recent balls without a source and re-enqueues them (default six deliveries). It never performs an unbounded historical backfill.
+
+The existing `GET /api/matches/:id/balls` response now includes nullable `commentary`, `commentarySource`, `commentaryFallbackReason`, and `commentaryGeneratedAt` fields for each delivery. These fields are additive; the existing ball shape and `seq` semantics remain intact. WebSocket commentary uses a separate `commentary_update` frame, keyed by `(matchId, seq)`, and does not advance the delivery cursor. Reconnect URLs include `commentarySince`, a lower bound for the client's retained recent deliveries; replay is bounded to the latest 100 persisted commentary rows after that bound. Live updates can overlap replay and are deduplicated by the client.
+
+The Commentary tab initially displays its existing deterministic delivery description. When a persisted AI result arrives, the matching delivery row is updated in place and marked `AI commentary`; deterministic results are marked `Data-based fallback`. React renders generated strings as text, not HTML.
+
+#### Phase 4.3 verification
+
+The additive commentary metadata migration was applied with `npm run db:deploy`; it adds nullable source, fallback-reason, and generation-time columns to `Ball`, with no backfill or existing-row deletion. The live `verify:commentary-e2e` check used the existing local backend and running `demo` simulator. It observed delivery sequence `16916` in cycle `71`, verified an AI-sourced commentary row in PostgreSQL, and received the matching `commentary_update` frame. The verifier creates no test rows and makes no direct commentary writes.
+
+The backend suite passes 155 tests across 15 files; the frontend suite passes 85 tests across 6 files; frontend lint and production build pass. This was a minimal single-delivery provider/E2E check, not a cadence or latency benchmark. During the short live window, persisted-delivery gaps above three seconds were still observed alongside slow remote database transactions. The run does not establish the cause or sustained cadence compliance; commentary persistence is asynchronous and uses one bounded writer. The one-second multi-client delivery requirement remains unverified by this check.
+
+Read-only minimal live verification against one existing persisted `demo` delivery (no rows are created or changed):
+
+```bash
+(cd server && npm run verify:commentary-ai)
+```
+
+The command makes one Groq generation request (subject to the provider service's bounded transient retry policy), validates the result against the stored event sequence and grounding rules, and prints the resulting line and sequence. It does not call Gemini or the OpenRouter fallback.
+
+With the migrated backend already running once on port 3000, observe one real simulator delivery through generation, database persistence, and WebSocket delivery:
+
+```bash
+(cd server && npm run verify:commentary-e2e)
+```
+
+This verifier makes no test records or direct commentary writes. The running simulator and configured AI provider continue their normal operation; the script waits at most 30 seconds and verifies the received frame against the corresponding persisted `Ball` row. It may observe an AI line or a deterministic fallback if provider quota/network conditions require it.
 
 Check current model availability without generating text:
 
@@ -361,7 +404,7 @@ The backend defaults to port `3000`. These are the HTTP routes currently registe
 | `GET /api/matches` | Returns `{ "matches": [...] }` with persisted match/team summaries, the current-cycle scoreboard when an innings exists, and each match’s `lastSeq`. | Public |
 | `GET /api/matches/:id` | Returns match metadata, teams, current-cycle innings, the current scoreboard, and `lastSeq`; also includes `recentCycleSummaries` and `nextCycleAt` for completed-result presentation. Returns `404` if the match does not exist. | Public |
 | `GET /api/matches/:id/scorecard` | Returns match status, current cycle, `lastSeq`, innings and batting/bowling figures aggregated from persisted deliveries. Returns `404` if the match does not exist. | Public |
-| `GET /api/matches/:id/balls?since=<seq>` | Returns `{ "balls": [...] }` in ascending sequence order, strictly after the non-negative integer `since`. `since` defaults to `0`; an existing match with no later deliveries returns an empty array. Returns `400` for an invalid cursor and `404` for an unknown match. | Public |
+| `GET /api/matches/:id/balls?since=<seq>` | Returns `{ "balls": [...] }` in ascending sequence order, strictly after the non-negative integer `since`. Each delivery also has nullable persisted commentary and source metadata. `since` defaults to `0`; an existing match with no later deliveries returns an empty array. Returns `400` for an invalid cursor and `404` for an unknown match. | Public |
 | `POST /api/matches/:id/predictions` | JSON body: `{ "innings": 1, "over": 2, "bucket": "0-5" }`; requires a bearer token. Accepts one prediction per authenticated user, innings and over before the target over starts. Returns the created unsettled prediction with `201`; returns `409` when the window is closed or a prediction already exists. | Authenticated |
 | `GET /api/matches/:id/predictions` | Returns the authenticated user’s persisted prediction history with pending/settled status, predicted bucket, actual runs and bucket when available, and points. | Authenticated |
 | `GET /api/matches/:id/leaderboard` | Returns match-scoped points and rankings for users with at least one prediction, across all innings and cycles. Equal points share standard competition ranks (for example, `1, 1, 3`). Pending picks count as zero until settled. | Public |
@@ -400,11 +443,11 @@ Chat uses `GET /api/matches/:id/chat` for approved bounded history and `beforeId
 The WebSocket upgrade uses the same HTTP server and port as the HTTP API. Connect with a WebSocket client to:
 
 ```text
-ws://localhost:3000/ws?matchId=demo&since=0
-ws://localhost:3000/ws?matchId=demo&since=12
+ws://localhost:3000/ws?matchId=demo&since=0&commentarySince=0
+ws://localhost:3000/ws?matchId=demo&since=12&commentarySince=20
 ```
 
-Both `matchId` and `since` are required. For a first connection use `since=0`; a reconnect should pass the last delivery sequence the client successfully processed. The cursor must be a non-negative database integer no greater than the match’s current `lastSeq`.
+`matchId` and `since` are required. For a first connection use `since=0`; a reconnect should pass the last delivery sequence the client successfully processed. The cursor must be a non-negative database integer no greater than the match’s current `lastSeq`. `commentarySince` is optional and independent: it asks for persisted commentary updates with delivery sequence greater than that lower bound, limited to the latest 100 rows. The browser derives this from the oldest retained delivery, not from its ball stream cursor.
 
 The server registers the upgraded socket for buffering before it reads the replay boundary. A single match-head query captures `headSeq`, after which the server acknowledges and begins replay:
 
@@ -442,6 +485,26 @@ Every delivery is sent as a `type: "ball"` message using the same serializer as 
   "totalWickets": 1,
   "legalBalls": 26,
   "committedAt": "2026-12-22T12:00:00.000Z"
+}
+```
+
+Persisted commentary is sent separately and may arrive before or after its corresponding ball frame during replay/reconnect. Clients associate it by `matchId` and `seq`; duplicate or out-of-order commentary frames do not alter the delivery cursor. Example:
+
+```json
+{
+  "type": "commentary_update",
+  "matchId": "demo",
+  "seq": 28,
+  "cycle": 1,
+  "innings": 2,
+  "over": 4,
+  "ball": 4,
+  "commentary": {
+    "text": "A single.",
+    "source": "ai",
+    "fallbackReason": null,
+    "generatedAt": "2026-12-24T12:00:00.000Z"
+  }
 }
 ```
 
@@ -496,7 +559,7 @@ Automated backend tests cover moderation authorization, message validation/rate 
 
 ### Day 3 / Phase 3.8 verification
 
-Backend tests passed (**133 tests across 13 files** in the latest Phase 4.1 run); frontend tests passed (**81 tests across 6 files** in the previous frontend phase); client lint and production build passed in that frontend phase. The backend suite includes the AI provider adapter tests. `verify:chat-db` passed against Supabase, including account normalization, shared fan/admin bearer-token authorization, rate limiting, private pending messages, and admin approval/rejection. `verify:predictions-db` passed against a temporary match: a signup-issued fan token accessed both prediction and chat routes; a pending chat message stayed out of public history; prediction locking and settlement held; prediction history and leaderboard totals remained correct across first-to-second innings and cycle 2; and each settled over produced an ordered live `leaderboard_update`. The script removed its temporary match and four users. Existing Gemini live moderation evidence was reused; its verification was not repeated in Phase 4.1.
+At the Day 3 / Phase 3.8 checkpoint, the report recorded 146 backend tests across 14 files and 81 frontend tests across 6 files. Current Phase 4.3 totals are listed in the Automated checks row and above. `verify:chat-db` passed against Supabase, including account normalization, shared fan/admin bearer-token authorization, rate limiting, private pending messages, and admin approval/rejection. `verify:predictions-db` passed against a temporary match: a signup-issued fan token accessed both prediction and chat routes; a pending chat message stayed out of public history; prediction locking and settlement held; prediction history and leaderboard totals remained correct across first-to-second innings and cycle 2; and each settled over produced an ordered live `leaderboard_update`. The script removed its temporary match and four users. Existing Gemini live moderation evidence was reused; its verification was not repeated in Phase 4.2.
 
 The browser cross-panel session flow and desktop/mobile viewports were not manually exercised in this run. The container has no configured browser automation harness, and the application backend was not running; no simulator was started for this check. Existing component and sync tests cover loading, empty, error, pending, locked/disabled, reconnect, deduplication, and innings/cycle state. A live test that proves persisted score advancement while prediction/chat/moderation requests overlap remains outstanding.
 
@@ -620,7 +683,7 @@ socket.onmessage = ({ data }) => {
 - Request bodies are validated with Zod. Error logging omits full error messages to reduce the chance of printing credentials.
 - Chat sending is fan-authenticated and rate limited. Gemini moderation runs before message persistence: safe content is approved automatically, abusive content returns `422`, and uncertain/provider-failure cases remain pending. The model receives only the candidate message text. Admin review stays available for pending messages. Live Gemini moderation was verified with the configured key and `gemini-helium`.
 - Express CORS currently uses its default permissive configuration. Restrict allowed origins before exposing a production deployment.
-- Keep `GEMINI_API_KEY` in `server/.env`; never expose it through a `VITE_` variable or browser bundle. Gemini chat moderation is integrated, while AI commentary and match Q&A are not.
+- Keep provider keys in `server/.env`; never expose them through a `VITE_` variable or browser bundle. Gemini is used for chat moderation. Commentary uses server-side Groq with OpenRouter fallback; Ask the Match is not implemented.
 
 ## Known limitations and setup dependencies
 
@@ -640,14 +703,14 @@ socket.onmessage = ({ data }) => {
 - The prior concurrent REST failures were followed by instrumented P2028 transaction-acquisition failures. Single-statement read paths and shorter simulator transactions were implemented; the latest 375-request local run had no failures. This does not establish long-run or deployed stability.
 - One earlier post-adjustment match transition measured below three seconds. The fresh final window recorded a 5,601 ms active-play gap with `P2028` followed by `ENETUNREACH`; persisted-state progress resumed after reloading the existing watched child. Sustained cadence is not established, and the 50-client p95 exceeded one second.
 - The WebSocket route is public and does not authenticate clients or restrict `Origin`; add deployment policy before exposing it beyond the demo.
-- There is no Gemini commentary or match Q&A implementation. Automatic moderation depends on a valid server-side Gemini key, network access, and available provider quota; without them, messages are queued privately for admin review.
+- Commentary persistence and live updates are implemented, but restart recovery deliberately examines only the latest configured number of unfinished deliveries (default six). Older balls without commentary retain their deterministic delivery description instead of triggering historical backfill. AI provider failure and quota exhaustion use deterministic stored-data fallback lines. Match Q&A is not implemented. Automatic chat moderation depends on a valid server-side Gemini key, network access, and available provider quota; without them, messages are queued privately for admin review.
 - The simulator is in-process. There is no distributed leader election or multi-instance coordination; run one backend instance for the demo.
 - The local REST load passed; the 50-client fan-out preserved ordering and delivery completeness but missed the one-second p95/max target. Neither check establishes production availability.
 
 ## Upcoming development roadmap
 
 1. Browser-check the current layouts and lifecycle timeline at 320, 360, 390, 430, 768, 1024, 1280, and 1440px; repeat simulator transition cadence checks over a longer run.
-2. Integrate grounded AI commentary and Ask the Match using stored match data; keep AI work off the scoring path.
+2. Implement Ask the Match using stored match data while keeping AI work off the scoring path.
 3. Add durable database integration tests and repeat multi-client realtime/load checks in the deployment environment.
 
 ## Phase 2.6 manual end-to-end checklist

@@ -2,6 +2,7 @@ import { getPrismaClient } from '../db/client.js'
 import { logSafeError } from '../logging.js'
 import { publishBall, publishMatchEvent } from '../services/ballBus.js'
 import { serializeBallEvent } from '../services/ballEvent.js'
+import { enqueueDeliveryCommentary } from '../services/commentaryQueue.js'
 import { settleOverPredictions } from '../services/predictions.js'
 import { createRequestId, logDiagnostic, measureDatabaseOperation, monotonicNow, monotonicNs, runMeasuredTransaction } from '../diagnostics.js'
 import { applyDelivery } from './scoring.js'
@@ -16,6 +17,17 @@ const MAX_MATCH_INTERVAL_MS = 3_000
 const MIN_RETRY_DELAY_MS = 1_000
 const MAX_RETRY_DELAY_MS = 30_000
 const runners = new Map()
+
+export function publishCommittedBall(event, enqueueCommentary = enqueueDeliveryCommentary, broadcast = publishBall) {
+  try { broadcast(event) } catch (error) { logSafeError('Committed ball broadcast failed', error) }
+  queueMicrotask(() => {
+    try {
+      Promise.resolve(enqueueCommentary(event)).catch((error) => logSafeError('Commentary enqueue failed', error))
+    } catch (error) {
+      logSafeError('Commentary enqueue failed', error)
+    }
+  })
+}
 
 function scheduleRetry(runner, matchId, operation, error) {
   runner.retryAttempt += 1
@@ -475,7 +487,7 @@ export async function startSimulator(matchId = 'demo', options = {}) {
         })
         const publishStartedAt = clock()
         const publishedAtNs = monotonicNs()
-        publishBall(result.event)
+        publishCommittedBall(result.event)
         if (result.leaderboardEvent) publishMatchEvent({ ...result.leaderboardEvent, lastSeq: result.seq })
         logDiagnostic({
           event: 'simulator.event_published', matchId, seq: result.seq,

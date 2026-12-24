@@ -91,7 +91,8 @@ function connection(options = {}) {
   const value = createMatchConnection({
     matchId: options.matchId ?? 'demo',
     since: options.since ?? 0,
-    urlFactory: (matchId, since) => `ws://localhost:3000/ws?matchId=${matchId}&since=${since}`,
+    commentarySince: options.commentarySince ?? 0,
+    urlFactory: (matchId, since, commentarySince) => `ws://localhost:3000/ws?matchId=${matchId}&since=${since}&commentarySince=${commentarySince}`,
     WebSocketImpl: FakeSocket,
     timers,
     onBall: options.onBall,
@@ -113,7 +114,7 @@ describe('sequence-aware browser match connection', () => {
   it('uses the requested match cursor and moves through connecting, synchronizing, and connected', async () => {
     const states = []
     const { value, socket } = connection({ since: 12, onStateChange: (state) => states.push(state.state) })
-    expect(socket.url).toBe('ws://localhost:3000/ws?matchId=demo&since=12')
+    expect(socket.url).toBe('ws://localhost:3000/ws?matchId=demo&since=12&commentarySince=0')
     expect(value.snapshot()).toMatchObject({ matchId: 'demo', cursor: 12, state: 'connecting' })
 
     socket.message(subscribed('demo', 12, 14))
@@ -139,6 +140,23 @@ describe('sequence-aware browser match connection', () => {
 
     expect(applied).toEqual([[9, 1, 2], [10, 2, 1]])
     expect(value.snapshot().cursor).toBe(10)
+  })
+
+  it('marks only post-boundary deliveries as live rather than replayed', async () => {
+    const applied = []
+    const { value, socket } = connection({ since: 0, onBall: (_event, deliveryInfo) => applied.push(deliveryInfo) })
+    socket.message(subscribed('demo', 0, 1))
+    socket.message(ball('demo', 1))
+    socket.message({ type: 'sync_complete', matchId: 'demo', lastSeq: 1 })
+    await value.messageQueue
+    socket.message(ball('demo', 2))
+    await value.messageQueue
+
+    expect(applied).toEqual([
+      { isReplay: true, headSeq: 1 },
+      { isReplay: false, headSeq: 1 },
+    ])
+    value.stop()
   })
 
   it('suppresses duplicate and stale delivery events', async () => {
@@ -204,6 +222,26 @@ describe('sequence-aware browser match connection', () => {
       leaderboard: [{ rank: 1, user: { id: 7, name: 'Fan' }, points: 10, predictions: 1 }],
     }
 
+    socket.message(update)
+    await flushMessages()
+
+    expect(receivedFrames.at(-1)).toEqual(update)
+    expect(value.snapshot()).toMatchObject({ cursor: 4, state: 'connected' })
+    expect(FakeSocket.instances).toHaveLength(1)
+    value.stop()
+  })
+
+  it('forwards delayed commentary independently of the ball cursor and reconnect URL', async () => {
+    const receivedFrames = []
+    const { value, socket } = connection({ since: 4, commentarySince: () => 2, onMessage: (frame) => receivedFrames.push(frame) })
+    expect(socket.url).toContain('commentarySince=2')
+    socket.message(subscribed('demo', 4, 4))
+    socket.message({ type: 'sync_complete', matchId: 'demo', lastSeq: 4 })
+    await flushMessages()
+    const update = {
+      type: 'commentary_update', matchId: 'demo', seq: 3, cycle: 1, innings: 1, over: 1, ball: 3,
+      commentary: { text: 'A single.', source: 'ai', fallbackReason: null, generatedAt: new Date(1_700_000_000_000).toISOString() },
+    }
     socket.message(update)
     await flushMessages()
 

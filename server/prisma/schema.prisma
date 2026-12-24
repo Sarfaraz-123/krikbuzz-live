@@ -39,6 +39,11 @@ enum ModerationStatus {
   rejected
 }
 
+enum CommentarySource {
+  ai
+  fallback
+}
+
 model User {
   id           Int          @id @default(autoincrement())
   email        String       @unique
@@ -51,65 +56,65 @@ model User {
 }
 
 model Team {
-  id          Int      @id @default(autoincrement())
+  id          Int       @id @default(autoincrement())
   name        String
-  code        String   @unique
+  code        String    @unique
   players     Player[]
-  homeMatches Match[]  @relation("TeamA")
-  awayMatches Match[] @relation("TeamB")
+  homeMatches Match[]   @relation("TeamA")
+  awayMatches Match[]   @relation("TeamB")
   innings     Innings[]
 }
 
 model Player {
-  id                  Int    @id @default(autoincrement())
-  name                String
-  teamId              Int
-  battingOrder        Int
-  isBowler            Boolean @default(false)
-  team                Team   @relation(fields: [teamId], references: [id], onDelete: Cascade)
-  strikerDeliveries   Ball[] @relation("Striker")
-  nonStrikerDeliveries Ball[] @relation("NonStriker")
-  bowlingDeliveries   Ball[] @relation("Bowler")
+  id                   Int     @id @default(autoincrement())
+  name                 String
+  teamId               Int
+  battingOrder         Int
+  isBowler             Boolean @default(false)
+  team                 Team    @relation(fields: [teamId], references: [id], onDelete: Cascade)
+  strikerDeliveries    Ball[]  @relation("Striker")
+  nonStrikerDeliveries Ball[]  @relation("NonStriker")
+  bowlingDeliveries    Ball[]  @relation("Bowler")
 
   @@unique([teamId, name])
   @@unique([teamId, battingOrder])
 }
 
 model Match {
-  id              String      @id
-  teamAId         Int
-  teamBId         Int
-  currentCycle    Int         @default(1)
-  lastSeq         Int         @default(0)
-  status          MatchStatus @default(live)
-  simulatorState  Json?
-  createdAt       DateTime    @default(now())
-  updatedAt       DateTime    @updatedAt
-  teamA           Team        @relation("TeamA", fields: [teamAId], references: [id])
-  teamB           Team        @relation("TeamB", fields: [teamBId], references: [id])
-  innings         Innings[]
-  balls           Ball[]
-  messages        Message[]
+  id             String      @id
+  teamAId        Int
+  teamBId        Int
+  currentCycle   Int         @default(1)
+  lastSeq        Int         @default(0)
+  status         MatchStatus @default(live)
+  simulatorState Json?
+  createdAt      DateTime    @default(now())
+  updatedAt      DateTime    @updatedAt
+  teamA          Team        @relation("TeamA", fields: [teamAId], references: [id])
+  teamB          Team        @relation("TeamB", fields: [teamBId], references: [id])
+  innings        Innings[]
+  balls          Ball[]
+  messages       Message[]
 
   @@index([status, updatedAt])
 }
 
 model Innings {
-  id            Int          @id @default(autoincrement())
+  id            Int           @id @default(autoincrement())
   matchId       String
   cycle         Int
   number        Int
   battingTeamId Int
-  runs          Int          @default(0)
-  wickets       Int          @default(0)
-  legalBalls    Int          @default(0)
+  runs          Int           @default(0)
+  wickets       Int           @default(0)
+  legalBalls    Int           @default(0)
   target        Int?
   status        InningsStatus @default(live)
   result        String?
-  startedAt     DateTime     @default(now())
+  startedAt     DateTime      @default(now())
   completedAt   DateTime?
-  match         Match        @relation(fields: [matchId], references: [id], onDelete: Cascade)
-  battingTeam   Team         @relation(fields: [battingTeamId], references: [id])
+  match         Match         @relation(fields: [matchId], references: [id], onDelete: Cascade)
+  battingTeam   Team          @relation(fields: [battingTeamId], references: [id])
   balls         Ball[]
   predictions   Prediction[]
 
@@ -118,31 +123,34 @@ model Innings {
 }
 
 model Ball {
-  id             Int       @id @default(autoincrement())
-  matchId        String
-  seq            Int
-  cycle          Int
-  inningsId      Int
-  overNumber     Int
-  ballNumber     Int
-  strikerId      Int
-  nonStrikerId   Int
-  bowlerId       Int
-  batRuns        Int       @default(0)
-  extras         Int       @default(0)
-  extraType      ExtraType?
-  isLegal        Boolean   @default(true)
-  isWicket       Boolean   @default(false)
-  inningsRuns    Int
-  inningsWickets Int
-  legalBalls     Int
-  commentary     String?
-  createdAt      DateTime  @default(now())
-  match          Match     @relation(fields: [matchId], references: [id], onDelete: Cascade)
-  innings        Innings   @relation(fields: [inningsId], references: [id], onDelete: Cascade)
-  striker        Player    @relation("Striker", fields: [strikerId], references: [id])
-  nonStriker     Player    @relation("NonStriker", fields: [nonStrikerId], references: [id])
-  bowler         Player    @relation("Bowler", fields: [bowlerId], references: [id])
+  id                       Int               @id @default(autoincrement())
+  matchId                  String
+  seq                      Int
+  cycle                    Int
+  inningsId                Int
+  overNumber               Int
+  ballNumber               Int
+  strikerId                Int
+  nonStrikerId             Int
+  bowlerId                 Int
+  batRuns                  Int               @default(0)
+  extras                   Int               @default(0)
+  extraType                ExtraType?
+  isLegal                  Boolean           @default(true)
+  isWicket                 Boolean           @default(false)
+  inningsRuns              Int
+  inningsWickets           Int
+  legalBalls               Int
+  commentary               String?
+  commentarySource         CommentarySource?
+  commentaryFallbackReason String?
+  commentaryGeneratedAt    DateTime?
+  createdAt                DateTime          @default(now())
+  match                    Match             @relation(fields: [matchId], references: [id], onDelete: Cascade)
+  innings                  Innings           @relation(fields: [inningsId], references: [id], onDelete: Cascade)
+  striker                  Player            @relation("Striker", fields: [strikerId], references: [id])
+  nonStriker               Player            @relation("NonStriker", fields: [nonStrikerId], references: [id])
+  bowler                   Player            @relation("Bowler", fields: [bowlerId], references: [id])
 
   @@unique([matchId, seq])
   @@index([matchId, seq])

@@ -56,11 +56,20 @@ function isBowlingRow(value) {
 
 function isBallEvent(value, matchId) {
   const person = (candidate) => candidate && (typeof candidate.id === 'number' || typeof candidate.id === 'string') && typeof candidate.name === 'string'
+  const commentaryValid = value?.commentary === undefined || value.commentary === null
+    ? (value?.commentarySource === undefined || value.commentarySource === null) &&
+      (value?.commentaryFallbackReason === undefined || value.commentaryFallbackReason === null) &&
+      (value?.commentaryGeneratedAt === undefined || value.commentaryGeneratedAt === null)
+    : typeof value.commentary === 'string' && value.commentary.length > 0 && value.commentary.length <= 180 &&
+      ['ai', 'fallback'].includes(value.commentarySource) &&
+      (value.commentaryFallbackReason === null || typeof value.commentaryFallbackReason === 'string') &&
+      typeof value.commentaryGeneratedAt === 'string' && Number.isFinite(Date.parse(value.commentaryGeneratedAt))
   return Boolean(value?.type === 'ball' && value.matchId === matchId && Number.isSafeInteger(value.seq) && value.seq > 0 &&
     Number.isSafeInteger(value.cycle) && Number.isSafeInteger(value.innings) && Number.isSafeInteger(value.over) && Number.isSafeInteger(value.ball) &&
     person(value.batsman) && person(value.nonStriker) && person(value.bowler) && Number.isSafeInteger(value.batRuns) &&
     Number.isSafeInteger(value.extras) && Number.isSafeInteger(value.runs) && typeof value.isLegal === 'boolean' && typeof value.isWicket === 'boolean' &&
-    Number.isSafeInteger(value.totalRuns) && Number.isSafeInteger(value.totalWickets) && Number.isSafeInteger(value.legalBalls) && typeof value.committedAt === 'string')
+    Number.isSafeInteger(value.totalRuns) && Number.isSafeInteger(value.totalWickets) && Number.isSafeInteger(value.legalBalls) &&
+    typeof value.committedAt === 'string' && commentaryValid)
 }
 
 export function createApiClient({
@@ -266,15 +275,17 @@ export function createApiClient({
   }
 }
 
-export function createWebSocketUrl({ matchId, since, baseUrl = runtimeEnv().VITE_WS_BASE_URL ?? '', location = globalThis.location } = {}) {
+export function createWebSocketUrl({ matchId, since, commentarySince = 0, baseUrl = runtimeEnv().VITE_WS_BASE_URL ?? '', location = globalThis.location } = {}) {
   if (typeof matchId !== 'string' || !matchId) throw new TypeError('matchId is required')
   if (!Number.isSafeInteger(since) || since < 0) throw new TypeError('since must be a non-negative safe integer')
+  if (!Number.isSafeInteger(commentarySince) || commentarySince < 0) throw new TypeError('commentarySince must be a non-negative safe integer')
   const configuredBase = baseUrl || runtimeEnv().VITE_API_BASE_URL || ''
   if (!configuredBase && !location?.origin) throw new TypeError('A browser location or WebSocket base URL is required')
   const endpoint = new URL('/ws', configuredBase ? new URL(configuredBase, location?.origin) : location.origin)
   endpoint.protocol = endpoint.protocol === 'https:' ? 'wss:' : 'ws:'
   endpoint.searchParams.set('matchId', matchId)
   endpoint.searchParams.set('since', String(since))
+  endpoint.searchParams.set('commentarySince', String(commentarySince))
   return endpoint.toString()
 }
 

@@ -136,7 +136,7 @@ export function createAiService({
     }))
   }
 
-  async function generateText({ system, prompt, provider, model, maxTokens = 256, temperature = 0.2 } = {}) {
+  async function generateText({ system, prompt, provider, model, maxTokens = 256, temperature = 0.2, reasoningEffort = 'low' } = {}) {
     provider = provider ?? env.AI_PROVIDER ?? DEFAULT_AI_PROVIDER
     model = model ?? env.AI_MODEL ?? DEFAULT_AI_MODEL
     if (!PROVIDERS[provider]) return { ok: false, reason: 'provider_not_supported' }
@@ -182,6 +182,7 @@ export function createAiService({
             { role: 'user', content: prompt },
           ],
           [provider === 'groq' ? 'max_completion_tokens' : 'max_tokens']: positiveInt(maxTokens, 256, 2_048),
+          ...(provider === 'groq' && ['low', 'medium', 'high'].includes(reasoningEffort) ? { reasoning_effort: reasoningEffort } : {}),
           temperature,
         }
       }

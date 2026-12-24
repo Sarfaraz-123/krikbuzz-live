@@ -41,6 +41,7 @@ describe('reusable free-only AI service', () => {
     expect(options.headers.authorization).toBe('Bearer secret')
     expect(JSON.parse(options.body).model).toBe('openai/gpt-oss-20b')
     expect(JSON.parse(options.body).max_completion_tokens).toBe(256)
+    expect(JSON.parse(options.body).reasoning_effort).toBe('low')
     expect(service.getUsageSnapshot().groq).toMatchObject({ requests: 1, successes: 1, inputTokens: 12, outputTokens: 7, remainingRequests: 7 })
   })
 

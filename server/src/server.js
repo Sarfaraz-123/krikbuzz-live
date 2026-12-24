@@ -8,6 +8,7 @@ import { logSafeError } from './logging.js'
 import { describeConnectionUrl, flushDiagnosticLog, logDiagnostic, safeErrorCategory } from './diagnostics.js'
 import { startSimulator, stopSimulator } from './simulator/runner.js'
 import { createWebSocketHub } from './services/websocketHub.js'
+import { commentaryPersistence } from './services/commentaryPersistence.js'
 
 function listen(server, port) {
   return new Promise((resolveListen, reject) => {
@@ -31,6 +32,7 @@ export async function startServer({
   prismaProvider = getPrismaClient,
   simulatorStarter = startSimulator,
   simulatorStopper = stopSimulator,
+  commentaryPersistenceService = commentaryPersistence,
   disconnect = disconnectPrisma,
   appFactory = createApp,
   httpServerFactory = createServer,
@@ -46,6 +48,7 @@ export async function startServer({
   let shutdownPromise
   let simulatorStarted = false
   let simulatorStartupPromise
+  let commentaryPersistenceStarted = false
 
   async function shutdown(signal) {
     if (shutdownPromise) return shutdownPromise
@@ -63,6 +66,11 @@ export async function startServer({
         if (simulatorStarted) await simulatorStopper('demo')
       } catch (error) {
         shutdownError = error
+      }
+      try {
+        if (commentaryPersistenceStarted) await commentaryPersistenceService.stop()
+      } catch (error) {
+        shutdownError ??= error
       }
       try {
         await websocketHub.close()
@@ -102,6 +110,8 @@ export async function startServer({
         void shutdown('SIGTERM').catch((error) => logSafeError('Server shutdown failed', error))
       })
     }
+    commentaryPersistenceStarted = true
+    await commentaryPersistenceService.start('demo')
     simulatorStartupPromise = Promise.resolve()
       .then(() => simulatorStarter('demo'))
       .then((started) => {

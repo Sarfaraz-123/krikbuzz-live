@@ -372,6 +372,9 @@
 .delivery-indicator-wicket-badge { top: -5px; right: -5px; background: var(--red-ink); }
 .delivery-copy { min-width: 0; }
 .delivery-copy > strong { display: block; overflow: hidden; color: var(--text); font-size: 11px; font-weight: 740; text-overflow: ellipsis; white-space: nowrap; }
+.commentary-attribution { display: block; width: fit-content; margin-top: 3px; color: var(--brand-hover); font-size: 8px; font-weight: 750; letter-spacing: 0.02em; }
+.commentary-pending { display: block; width: fit-content; margin-top: 3px; color: var(--muted); font-size: 8px; font-style: italic; }
+.commentary-attribution-fallback { color: var(--muted); }
 .delivery-copy p { overflow: hidden; margin: 3px 0 0; color: var(--muted); font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
 .delivery-copy p span { padding-inline: 3px; color: var(--slate-300); }
 .delivery-score { color: var(--text); font-size: 10px; font-weight: 760; font-variant-numeric: tabular-nums; white-space: nowrap; }
@@ -454,6 +457,7 @@
   .detail-columns { grid-template-columns: minmax(0, 1fr); gap: 12px; margin-top: 12px; }
   .view-panel:not([data-active="true"]) { display: none; }
   .current-over-panel, .scorecard-section, .delivery-feed { padding: 14px 12px; }
+  .delivery-feed > .feed-heading { position: sticky; z-index: 9; top: 114px; margin: -14px -12px 12px; padding: 11px 12px 9px; border-bottom: 1px solid var(--line); border-radius: 11px 11px 0 0; background: var(--surface); }
   .prediction-panel { padding: 14px 12px; }
   .prediction-panel-grid { grid-template-columns: minmax(0, 1fr); }
   .innings-picker { margin-bottom: 10px; }

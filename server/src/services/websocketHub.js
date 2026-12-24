@@ -10,6 +10,7 @@ const MATCH_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/
 const REPLAY_BATCH_SIZE = 100
 const REPLAY_CACHE_EVENTS = 1_000
 const SYNC_CHAT_EVENT_LIMIT = 1_000
+const COMMENTARY_REPLAY_LIMIT = 100
 
 function rejectUpgrade(socket, status, message) {
   if (socket.destroyed) return
@@ -34,7 +35,7 @@ function parseSubscription(requestUrl) {
 
   if (url.pathname !== '/ws') return { error: { status: 404, message: 'WebSocket endpoint not found' } }
   for (const key of url.searchParams.keys()) {
-    if (key !== 'matchId' && key !== 'since') {
+    if (key !== 'matchId' && key !== 'since' && key !== 'commentarySince') {
       return { error: { status: 400, message: 'Unsupported WebSocket query parameter' } }
     }
   }
@@ -56,7 +57,20 @@ function parseSubscription(requestUrl) {
     return { error: { status: 400, message: 'since must be a non-negative integer' } }
   }
 
-  return { matchId: matchIds[0], since }
+  const commentarySinceValues = url.searchParams.getAll('commentarySince')
+  if (commentarySinceValues.length > 1) {
+    return { error: { status: 400, message: 'commentarySince may be provided only once' } }
+  }
+  let commentarySince = null
+  if (commentarySinceValues.length === 1) {
+    try {
+      commentarySince = parseSequence(commentarySinceValues[0])
+    } catch {
+      return { error: { status: 400, message: 'commentarySince must be a non-negative integer' } }
+    }
+  }
+
+  return { matchId: matchIds[0], since, commentarySince }
 }
 
 export function createWebSocketHub({
@@ -315,6 +329,16 @@ export function createWebSocketHub({
 
   function broadcastMatchEvent(event) {
     if (closed || !event || typeof event.matchId !== 'string' || typeof event.type !== 'string') return
+    if (event.type === 'commentary_update') {
+      const item = event.commentary
+      if (!Number.isSafeInteger(event.seq) || event.seq < 1 || !item || typeof item.text !== 'string' ||
+        !['ai', 'fallback'].includes(item.source) || typeof item.generatedAt !== 'string') return
+      const clients = clientsByMatch.get(event.matchId)
+      if (!clients?.size) return
+      const payload = JSON.stringify(event)
+      for (const state of [...clients]) sendFrameToClient(state, payload)
+      return
+    }
     if (event.type === 'chat_message' &&
         (event.message?.matchId !== event.matchId || event.message?.moderationStatus !== 'approved')) return
     const clients = clientsByMatch.get(event.matchId)
@@ -342,6 +366,63 @@ export function createWebSocketHub({
           state.controlEvents.set(event.type, payload)
         }
       }
+    }
+  }
+
+  function serializeCommentaryUpdate(row) {
+    if (typeof row.commentary !== 'string' || !row.commentary || !['ai', 'fallback'].includes(row.commentarySource)) return null
+    const generatedAt = row.commentaryGeneratedAt instanceof Date
+      ? row.commentaryGeneratedAt.toISOString()
+      : new Date(row.commentaryGeneratedAt).toISOString()
+    return {
+      type: 'commentary_update',
+      matchId: row.matchId,
+      seq: row.seq,
+      cycle: row.cycle,
+      innings: row.innings?.number ?? row.innings,
+      over: row.overNumber,
+      ball: row.ballNumber,
+      commentary: {
+        text: row.commentary,
+        source: row.commentarySource,
+        fallbackReason: row.commentaryFallbackReason ?? null,
+        generatedAt,
+      },
+    }
+  }
+
+  async function replayCommentary(state) {
+    if (state.closed || state.headSeq == null) return
+    try {
+      const rows = await prismaProvider().ball.findMany({
+        where: {
+          matchId: state.matchId,
+          seq: { gt: state.commentarySince, lte: state.headSeq },
+          commentary: { not: null },
+          commentarySource: { not: null },
+          commentaryGeneratedAt: { not: null },
+        },
+        orderBy: { seq: 'desc' },
+        take: COMMENTARY_REPLAY_LIMIT,
+        select: {
+          matchId: true, seq: true, cycle: true, overNumber: true, ballNumber: true,
+          commentary: true, commentarySource: true, commentaryFallbackReason: true,
+          commentaryGeneratedAt: true, innings: { select: { number: true } },
+        },
+      })
+      if (state.closed) return
+      for (const row of rows.reverse()) {
+        const frame = serializeCommentaryUpdate(row)
+        if (frame && !sendFrameToClient(state, JSON.stringify(frame))) return
+      }
+    } catch (error) {
+      if (state.closed) return
+      logSafeError('WebSocket commentary replay failed', error)
+      sendFrameToClient(state, JSON.stringify({
+        type: 'commentary_sync_error',
+        matchId: state.matchId,
+        message: 'Stored commentary could not be recovered. Refresh recent delivery history to retry.',
+      }))
     }
   }
 
@@ -506,6 +587,7 @@ export function createWebSocketHub({
 
       if (!await replayHistory(state, match.lastSeq)) return
       if (!await drainBufferedEvents(state)) return
+      void replayCommentary(state)
       logDiagnostic({
         event: 'websocket.replay_complete', matchId: state.matchId, since: state.since,
         headSeq: state.lastSentSeq, count: state.replayEvents ?? 0,
@@ -554,10 +636,17 @@ export function createWebSocketHub({
         rejectUpgrade(socket, 400, 'since cannot be ahead of the current match sequence')
         return
       }
+      if (subscription.commentarySince != null && subscription.commentarySince > match.lastSeq) {
+        rejectUpgrade(socket, 400, 'commentarySince cannot be ahead of the current match sequence')
+        return
+      }
       if (socket.destroyed) return
 
       wss.handleUpgrade(request, socket, head, (client) => {
-        wss.emit('connection', client, request, subscription)
+        wss.emit('connection', client, request, {
+          ...subscription,
+          commentarySince: subscription.commentarySince ?? Math.max(0, match.lastSeq - 49),
+        })
       })
     })().catch((error) => {
       logSafeError('WebSocket upgrade failed', error)
@@ -575,6 +664,7 @@ export function createWebSocketHub({
       client,
       matchId: subscription.matchId,
       since: subscription.since,
+      commentarySince: subscription.commentarySince,
       lastSentSeq: subscription.since,
       headSeq: null,
       phase: 'syncing',

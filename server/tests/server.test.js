@@ -41,15 +41,19 @@ describe('HTTP server lifecycle', () => {
         return true
       },
       simulatorStopper: async () => { calls.push('simulator-stop') },
+      commentaryPersistenceService: {
+        start: async () => { calls.push('commentary-start') },
+        stop: async () => { calls.push('commentary-stop') },
+      },
       appFactory: () => () => {},
       httpServerFactory: makeServerFactory((server) => { httpServer = server }),
       websocketHubFactory: () => ({ close: async () => { calls.push('websocket-close') } }),
     })
 
     expect(httpServer.listening).toBe(true)
-    expect(calls).toEqual(['connect', 'simulator-start:true'])
+    expect(calls).toEqual(['connect', 'commentary-start', 'simulator-start:true'])
     await started.shutdown()
-    expect(calls).toEqual(['connect', 'simulator-start:true', 'simulator-stop', 'websocket-close', 'disconnect'])
+    expect(calls).toEqual(['connect', 'commentary-start', 'simulator-start:true', 'simulator-stop', 'commentary-stop', 'websocket-close', 'disconnect'])
     expect(httpServer.listening).toBe(false)
   })
 
@@ -95,6 +99,7 @@ describe('HTTP server lifecycle', () => {
       disconnect: async () => { calls.push('disconnect') },
       simulatorStarter: async () => true,
       simulatorStopper: async () => { calls.push('stop-begin'); await stopped; calls.push('stop-end') },
+      commentaryPersistenceService: { start: async () => {}, stop: async () => {} },
       appFactory: () => () => {},
       httpServerFactory: makeServerFactory(),
       websocketHubFactory: () => ({ close: async () => { calls.push('websocket-close') } }),

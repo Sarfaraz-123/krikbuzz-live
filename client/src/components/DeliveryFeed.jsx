@@ -190,7 +190,11 @@ export function DeliveryFeed({ balls, match = null }) {
                 <span className="delivery-over">{formatDeliveryNotation(event)}</span>
                 <DeliveryIndicator event={event} />
                 <div className="delivery-copy">
-                  <strong>{describeDelivery(event)}</strong>
+                  <strong>{event.commentary || describeDelivery(event)}</strong>
+                  {event.commentarySource && <span className={`commentary-attribution commentary-attribution-${event.commentarySource}`}>
+                    {event.commentarySource === 'ai' ? 'AI commentary' : 'Data-based fallback'}
+                  </span>}
+                  {!event.commentarySource && event.commentaryPending && <span className="commentary-pending">Commentary pending…</span>}
                   <p>{event.batsman.name} <span>·</span> {event.bowler.name}</p>
                 </div>
                 <span className="delivery-score" aria-label={`Score ${event.totalRuns} for ${event.totalWickets}`}>{event.totalRuns}/{event.totalWickets}</span>

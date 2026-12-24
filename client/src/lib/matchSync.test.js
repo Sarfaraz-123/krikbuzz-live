@@ -110,7 +110,7 @@ function createHarness({ match = makeMatch(), scorecard = makeScorecard(), getBa
       start() { this.started = true },
       stop() { this.stopped = true },
       resetCursor(since) { this.since = since },
-      ball: (delivery) => options.onBall(delivery),
+      ball: (delivery, deliveryInfo) => options.onBall(delivery, deliveryInfo),
       frame: (message) => options.onMessage(message),
       state: (state) => options.onStateChange({ state }),
     }
@@ -118,7 +118,7 @@ function createHarness({ match = makeMatch(), scorecard = makeScorecard(), getBa
     calls.push(options.since)
     return connection
   }
-  const session = new MatchSyncSession({ matchId: 'demo', api, webSocketUrl: (id, since) => `ws://test/ws?matchId=${id}&since=${since}`, connectionFactory })
+  const session = new MatchSyncSession({ matchId: 'demo', api, webSocketUrl: (id, since, commentarySince) => `ws://test/ws?matchId=${id}&since=${since}&commentarySince=${commentarySince}`, connectionFactory })
   return {
     session,
     api,
@@ -137,6 +137,26 @@ async function waitFor(predicate) {
 }
 
 describe('match REST and WebSocket synchronization', () => {
+  it('shows pending commentary only for a new live delivery and clears it on the persisted update', async () => {
+    const harness = createHarness()
+    harness.session.start()
+    await waitFor(() => harness.connections.length === 1)
+    const live = event(11)
+    await harness.connections[0].ball(live, { isReplay: false, headSeq: 10 })
+
+    expect(harness.session.getSnapshot().balls.at(-1)).toMatchObject({ seq: 11, commentaryPending: true })
+
+    harness.connections[0].frame({
+      type: 'commentary_update', matchId: 'demo', seq: 11, cycle: 1, innings: 2, over: 2, ball: 11,
+      commentary: { text: 'Steve Smith scores a single off Jasprit Bumrah.', source: 'ai', fallbackReason: null, generatedAt: '2026-12-24T12:00:00.000Z' },
+    })
+
+    expect(harness.session.getSnapshot().balls.at(-1)).toMatchObject({
+      seq: 11, commentaryPending: false, commentarySource: 'ai',
+    })
+    harness.session.stop()
+  })
+
   it('connects from the lower independent snapshot watermark and applies only newer events to each view', async () => {
     const harness = createHarness({ match: makeMatch(10, { runs: 12 }), scorecard: makeScorecard(8, { runs: 10 }) })
     harness.session.start()
@@ -186,6 +206,51 @@ describe('match REST and WebSocket synchronization', () => {
     await waitFor(() => harness.session.getSnapshot().balls.length === 1)
     expect(harness.session.getSnapshot().balls).toEqual([live])
     expect(harness.api.getBalls).toHaveBeenCalledWith('demo', 0, expect.objectContaining({ signal: expect.anything() }))
+    harness.session.stop()
+  })
+
+  it('applies delayed commentary to the matching delivery without changing the ball cursor', async () => {
+    const history = deferred()
+    const harness = createHarness({ getBalls: () => history.promise })
+    harness.session.start()
+    await waitFor(() => harness.connections.length === 1)
+    const update = {
+      type: 'commentary_update', matchId: 'demo', seq: 10, cycle: 1, innings: 2, over: 2, ball: 10,
+      commentary: { text: 'A single.', source: 'ai', fallbackReason: null, generatedAt: '2026-12-24T12:00:00.000Z' },
+    }
+    harness.connections[0].frame(update)
+    harness.connections[0].frame(update)
+    expect(harness.session.getSnapshot().streamCursor).toBe(10)
+    expect(harness.connections[0].options.commentarySince()).toBe(0)
+
+    history.resolve([event(10)])
+    await waitFor(() => harness.session.getSnapshot().balls[0]?.commentary === 'A single.')
+
+    expect(harness.session.getSnapshot().balls).toMatchObject([{
+      seq: 10, commentary: 'A single.', commentarySource: 'ai', commentaryFallbackReason: null,
+    }])
+    expect(harness.session.getSnapshot().streamCursor).toBe(10)
+    harness.session.stop()
+  })
+
+  it('merges out-of-order commentary updates across innings and cycles by delivery identity', async () => {
+    const historyRows = [
+      event(10, { cycle: 1, innings: 2, over: 1, ball: 1 }),
+      event(11, { cycle: 2, innings: 1, over: 1, ball: 1 }),
+    ]
+    const harness = createHarness({ getBalls: async () => historyRows })
+    harness.session.start()
+    await waitFor(() => harness.connections.length === 1 && harness.session.getSnapshot().balls.length === 2)
+    const update = (seq, cycle, innings, text) => ({
+      type: 'commentary_update', matchId: 'demo', seq, cycle, innings, over: 1, ball: 1,
+      commentary: { text, source: 'fallback', fallbackReason: 'quota_exhausted', generatedAt: '2026-12-24T12:00:00.000Z' },
+    })
+    harness.connections[0].frame(update(11, 2, 1, 'Cycle two delivery.'))
+    harness.connections[0].frame(update(10, 1, 2, 'Prior innings delivery.'))
+
+    expect(harness.session.getSnapshot().balls.map((ball) => [ball.seq, ball.cycle, ball.commentary])).toEqual([
+      [10, 1, 'Prior innings delivery.'], [11, 2, 'Cycle two delivery.'],
+    ])
     harness.session.stop()
   })
 

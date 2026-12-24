@@ -251,7 +251,8 @@ describe('match read APIs', () => {
       { matchExists: true, matchId: 'demo', seq: 3, cycle: 1, innings: 1, overNumber: 1, ballNumber: 3,
         striker: { id: 11, name: 'Batter' }, nonStriker: { id: 12, name: 'Partner' }, bowler: { id: 21, name: 'Bowler' },
         batRuns: 2, extras: 0, extraType: null, isLegal: true, isWicket: false, inningsRuns: 6, inningsWickets: 0,
-        legalBalls: 3, createdAt: date },
+        legalBalls: 3, createdAt: date, commentary: 'A double.', commentarySource: 'ai',
+        commentaryFallbackReason: null, commentaryGeneratedAt: date },
       { matchExists: true, matchId: 'demo', seq: 4, cycle: 1, innings: 1, overNumber: 1, ballNumber: 4,
         striker: { id: 11, name: 'Batter' }, nonStriker: { id: 12, name: 'Partner' }, bowler: { id: 21, name: 'Bowler' },
         batRuns: 0, extras: 0, extraType: null, isLegal: true, isWicket: false, inningsRuns: 6, inningsWickets: 0,
@@ -268,6 +269,8 @@ describe('match read APIs', () => {
     expect(response.body.balls[0]).toMatchObject({
       type: 'ball', matchId: 'demo', innings: 1, over: 1, ball: 3,
       batsman: { name: 'Batter' }, runs: 2, totalRuns: 6,
+      commentary: 'A double.', commentarySource: 'ai', commentaryFallbackReason: null,
+      commentaryGeneratedAt: date.toISOString(),
     })
     expect(query).toHaveBeenCalledOnce()
   })

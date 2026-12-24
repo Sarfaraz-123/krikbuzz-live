@@ -328,7 +328,9 @@ export function createMatchRouter({
              jsonb_build_object('id', non_striker."id", 'name', non_striker."name") AS "nonStriker",
              jsonb_build_object('id', bowler."id", 'name', bowler."name") AS "bowler",
              b."batRuns", b."extras", b."extraType", b."isLegal", b."isWicket",
-             b."inningsRuns", b."inningsWickets", b."legalBalls", b."createdAt"
+             b."inningsRuns", b."inningsWickets", b."legalBalls", b."createdAt",
+             b."commentary", b."commentarySource"::text AS "commentarySource",
+             b."commentaryFallbackReason", b."commentaryGeneratedAt"
       FROM "Match" AS m
       LEFT JOIN "Ball" AS b ON b."matchId" = m."id" AND b."seq" > ${since}
       LEFT JOIN "Innings" AS i ON i."id" = b."inningsId"
@@ -339,12 +341,18 @@ export function createMatchRouter({
       ORDER BY b."seq" ASC
     `, { operation: 'http.matches.balls', requestId: req.diagnosticRequestId, matchId: req.params.id, step: 'single_ordered_history_query' })
     if (rows.length === 0) throw new HttpError(404, 'Match not found')
-    const balls = rows.filter((row) => row.seq !== null).map((row) => serializeBallEvent({
-      ...row,
-      innings: { number: row.innings },
-      overNumber: row.overNumber,
-      ballNumber: row.ballNumber,
-      createdAt: new Date(row.createdAt),
+    const balls = rows.filter((row) => row.seq !== null).map((row) => ({
+      ...serializeBallEvent({
+        ...row,
+        innings: { number: row.innings },
+        overNumber: row.overNumber,
+        ballNumber: row.ballNumber,
+        createdAt: new Date(row.createdAt),
+      }),
+      commentary: row.commentary ?? null,
+      commentarySource: row.commentarySource ?? null,
+      commentaryFallbackReason: row.commentaryFallbackReason ?? null,
+      commentaryGeneratedAt: row.commentaryGeneratedAt ? new Date(row.commentaryGeneratedAt).toISOString() : null,
     }))
     return res.json({ balls })
   }))

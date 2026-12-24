@@ -156,6 +156,27 @@ describe('match REST and WebSocket synchronization', () => {
     harness.session.stop()
   })
 
+  it('recovers summary replay failures from the authoritative match snapshot without disturbing the ball cursor', async () => {
+    const harness = createHarness()
+    harness.session.start()
+    await waitFor(() => harness.connections.length === 1)
+    const summary = {
+      type: 'innings_summary', matchId: 'demo', cycle: 1, innings: 1,
+      highlights: ['India finished on 10/1.', 'Asha Batter made 8 runs.', 'The innings included one four.'],
+      source: 'fallback', fallbackReason: 'restart_recovery', generatedAt: '2026-12-24T12:00:00.000Z',
+    }
+    const snapshot = makeMatch()
+    snapshot.inningsSummaries = [summary]
+    harness.setSnapshots(snapshot, makeScorecard())
+
+    harness.connections[0].frame({ type: 'innings_summary_sync_error', matchId: 'demo', message: 'Stored summaries could not be recovered.' })
+    await waitFor(() => harness.session.getSnapshot().inningsSummaries.length === 1)
+
+    expect(harness.session.getSnapshot().inningsSummaries).toEqual([summary])
+    expect(harness.session.getSnapshot().streamCursor).toBe(10)
+    harness.session.stop()
+  })
+
   it('shows pending commentary only for a new live delivery and clears it on the persisted update', async () => {
     const harness = createHarness()
     harness.session.start()

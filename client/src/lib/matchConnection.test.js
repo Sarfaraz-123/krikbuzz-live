@@ -86,6 +86,28 @@ function ball(matchId, seq, cycle = 1, innings = 1) {
   return { type: 'ball', matchId, seq, cycle, innings, over: 1, ball: seq, runs: 1, isLegal: true, isWicket: false }
 }
 
+function inningsSummary(cycle = 1, innings = 1) {
+  return {
+    type: 'innings_summary', matchId: 'demo', cycle, innings,
+    highlights: ['India finished on 10/1.', 'Asha Batter made 8 runs.', 'The innings included one four.'],
+    source: 'fallback', fallbackReason: 'provider_unavailable', generatedAt: new Date(1_700_000_000_000).toISOString(),
+  }
+}
+
+function commentary(seq) {
+  return {
+    type: 'commentary_update', matchId: 'demo', seq, cycle: 1, innings: 1, over: 1, ball: seq,
+    commentary: { text: 'A single.', source: 'ai', fallbackReason: null, generatedAt: new Date(1_700_000_000_000).toISOString() },
+  }
+}
+
+function chatMessage(id) {
+  return {
+    type: 'chat_message', matchId: 'demo',
+    message: { id, matchId: 'demo', text: 'Good shot.', moderationStatus: 'approved', createdAt: new Date(1_700_000_000_000).toISOString(), user: { id: 8, name: 'Fan' } },
+  }
+}
+
 function connection(options = {}) {
   const timers = options.timers ?? createTimers()
   const value = createMatchConnection({
@@ -248,6 +270,98 @@ describe('sequence-aware browser match connection', () => {
     expect(receivedFrames.at(-1)).toEqual(update)
     expect(value.snapshot()).toMatchObject({ cursor: 4, state: 'connected' })
     expect(FakeSocket.instances).toHaveLength(1)
+    value.stop()
+  })
+
+  it('accepts replayed innings summaries and interleaved commentary and chat without changing ball ordering', async () => {
+    const applied = []
+    const received = []
+    const { value, socket, timers } = connection({ since: 4, onBall: (delivery) => applied.push(delivery.seq), onMessage: (frame) => received.push(frame) })
+    socket.message(subscribed('demo', 4, 6))
+    socket.message(ball('demo', 5))
+    socket.message(inningsSummary(2, 1))
+    socket.message(commentary(5))
+    socket.message(chatMessage(22))
+    socket.message(ball('demo', 6))
+    socket.message({ type: 'sync_complete', matchId: 'demo', lastSeq: 6 })
+    await value.messageQueue
+
+    expect(applied).toEqual([5, 6])
+    expect(received.map((frame) => frame.type)).toEqual([
+      'subscribed', 'ball', 'innings_summary', 'commentary_update', 'chat_message', 'ball', 'sync_complete',
+    ])
+    expect(value.snapshot()).toMatchObject({ cursor: 6, state: 'connected' })
+    expect(timers.tasks.size).toBe(0)
+    expect(FakeSocket.instances).toHaveLength(1)
+    value.stop()
+  })
+
+  it('keeps the connection stable across a summary replay after reconnect and resumes from the last ball cursor', async () => {
+    const applied = []
+    const received = []
+    const { value, socket, timers } = connection({ onBall: (delivery) => applied.push(delivery.seq), onMessage: (frame) => received.push(frame) })
+    const summary = inningsSummary(3, 2)
+    socket.message(subscribed('demo', 0, 0))
+    socket.message({ type: 'sync_complete', matchId: 'demo', lastSeq: 0 })
+    socket.message(summary)
+    await value.messageQueue
+    expect(value.snapshot()).toMatchObject({ cursor: 0, state: 'connected' })
+
+    socket.close(1006, 'network lost')
+    expect(value.snapshot().state).toBe('reconnecting')
+    timers.advance(timers.delays.at(-1))
+    const reconnect = FakeSocket.instances.at(-1)
+    reconnect.open()
+    expect(reconnect.url).toContain('since=0')
+    reconnect.message(subscribed('demo', 0, 2))
+    reconnect.message(ball('demo', 1))
+    reconnect.message(summary)
+    reconnect.message(commentary(1))
+    reconnect.message(chatMessage(23))
+    reconnect.message(ball('demo', 2))
+    reconnect.message({ type: 'sync_complete', matchId: 'demo', lastSeq: 2 })
+    await value.messageQueue
+
+    expect(applied).toEqual([1, 2])
+    expect(received.filter((frame) => frame.type === 'innings_summary')).toHaveLength(2)
+    expect(received.filter((frame) => frame.type === 'commentary_update')).toHaveLength(1)
+    expect(received.filter((frame) => frame.type === 'chat_message')).toHaveLength(1)
+    expect(value.snapshot()).toMatchObject({ cursor: 2, state: 'connected' })
+    expect(timers.tasks.size).toBe(0)
+    expect(FakeSocket.instances).toHaveLength(2)
+    value.stop()
+  })
+
+  it('forwards summary replay errors without reconnecting and ignores explicitly non-critical unknown frames', async () => {
+    const received = []
+    const errors = []
+    const { value, socket, timers } = connection({ onMessage: (frame) => received.push(frame), onError: (error) => errors.push(error) })
+    socket.message(subscribed('demo', 0, 0))
+    socket.message({ type: 'sync_complete', matchId: 'demo', lastSeq: 0 })
+    socket.message({ type: 'innings_summary_sync_error', matchId: 'demo', message: 'Stored summaries could not be recovered.' })
+    socket.message({ type: 'future_extension', critical: false, payload: { ignored: true } })
+    await value.messageQueue
+
+    expect(received.map((frame) => frame.type)).toContain('innings_summary_sync_error')
+    expect(received.map((frame) => frame.type)).not.toContain('future_extension')
+    expect(errors).toEqual([])
+    expect(value.snapshot()).toMatchObject({ cursor: 0, state: 'connected' })
+    expect(timers.tasks.size).toBe(0)
+    value.stop()
+  })
+
+  it('keeps an unknown unmarked frame as a protocol error and requests recovery', async () => {
+    const errors = []
+    const { value, socket, timers } = connection({ onError: (error) => errors.push(error) })
+    socket.message(subscribed('demo', 0, 0))
+    socket.message({ type: 'sync_complete', matchId: 'demo', lastSeq: 0 })
+    await value.messageQueue
+    socket.message({ type: 'future_required_frame' })
+    await value.messageQueue
+
+    expect(errors.at(-1)?.message).toBe('Unsupported WebSocket frame type: future_required_frame')
+    expect(value.snapshot()).toMatchObject({ cursor: 0, state: 'reconnecting' })
+    expect(timers.tasks.size).toBe(1)
     value.stop()
   })
 

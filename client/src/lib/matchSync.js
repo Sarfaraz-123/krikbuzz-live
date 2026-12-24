@@ -1,4 +1,5 @@
 import { createMatchConnection } from './matchConnection.js'
+import { validChatMessage, validCommentaryUpdate, validInningsSummary, validSyncError, validLeaderboardUpdate } from './matchProtocol.js'
 import { formatOvers } from './cricket.js'
 
 const RECENT_BALL_COUNT = 50
@@ -111,25 +112,6 @@ function mergeBalls(current, incoming, limit = RECENT_BALL_COUNT) {
     .slice(-limit)
 }
 
-function validCommentaryUpdate(frame, matchId) {
-  const item = frame?.commentary
-  return Boolean(frame?.type === 'commentary_update' && frame.matchId === matchId && Number.isSafeInteger(frame.seq) && frame.seq > 0 &&
-    Number.isSafeInteger(frame.cycle) && frame.cycle > 0 && Number.isSafeInteger(frame.innings) && frame.innings > 0 &&
-    Number.isSafeInteger(frame.over) && frame.over > 0 && Number.isSafeInteger(frame.ball) && frame.ball > 0 &&
-    typeof item?.text === 'string' && item.text.trim().length > 0 && item.text.length <= 180 &&
-    ['ai', 'fallback'].includes(item.source) &&
-    (item.source === 'ai' ? item.fallbackReason === null : typeof item.fallbackReason === 'string') &&
-    typeof item.generatedAt === 'string' && Number.isFinite(Date.parse(item.generatedAt)))
-}
-
-function validInningsSummary(frame, matchId) {
-  return Boolean(frame?.type === 'innings_summary' && frame.matchId === matchId && Number.isSafeInteger(frame.cycle) && frame.cycle > 0 &&
-    Number.isSafeInteger(frame.innings) && [1, 2].includes(frame.innings) && Array.isArray(frame.highlights) && frame.highlights.length === 3 &&
-    frame.highlights.every((highlight) => typeof highlight === 'string' && highlight.trim().length > 0 && highlight.length <= 240) &&
-    ['ai', 'fallback'].includes(frame.source) && (frame.source === 'ai' ? frame.fallbackReason === null : typeof frame.fallbackReason === 'string') &&
-    typeof frame.generatedAt === 'string' && Number.isFinite(Date.parse(frame.generatedAt)))
-}
-
 function mergeInningsSummaries(current, incoming) {
   const byKey = new Map()
   for (const item of [...current, ...incoming]) {
@@ -150,13 +132,6 @@ function applyCommentary(ball, frame) {
     commentaryGeneratedAt: frame.commentary.generatedAt,
     commentaryPending: false,
   }
-}
-
-function validChatMessage(message, matchId) {
-  return Boolean(message && Number.isSafeInteger(message.id) && message.id > 0 && message.matchId === matchId &&
-    typeof message.text === 'string' && message.text.length > 0 && message.text.length <= 500 &&
-    Number.isSafeInteger(message.user?.id) && typeof message.user.name === 'string' &&
-    typeof message.createdAt === 'string' && Number.isFinite(Date.parse(message.createdAt)))
 }
 
 function findsScorecardPlayers(scorecard, event) {
@@ -321,12 +296,12 @@ export class MatchSyncSession {
 
   onFrame(frame, epoch) {
     if (!this.isCurrent(epoch)) return
-    if (frame.type === 'chat_message' && frame.matchId === this.matchId && validChatMessage(frame.message, this.matchId)) {
+    if (validChatMessage(frame, this.matchId)) {
       for (const listener of this.chatListeners) {
         try { listener(frame.message) } catch { /* A chat view error must not affect delivery synchronization. */ }
       }
     }
-    if (frame.type === 'leaderboard_update' && frame.matchId === this.matchId) {
+    if (validLeaderboardUpdate(frame, this.matchId)) {
       this.publish({ leaderboardUpdate: frame })
     }
     if (validInningsSummary(frame, this.matchId)) {
@@ -335,8 +310,13 @@ export class MatchSyncSession {
       this.publish({ inningsSummaries, match })
     }
     if (frame.type === 'commentary_update') this.applyCommentaryUpdate(frame)
-    if (frame.type === 'commentary_sync_error' && frame.matchId === this.matchId && validSeq(this.historySince)) {
+    if (validSyncError(frame, this.matchId, 'commentary_sync_error') && validSeq(this.historySince)) {
       void this.loadHistory(this.historySince, epoch)
+    }
+    if (validSyncError(frame, this.matchId, 'innings_summary_sync_error')) {
+      void this.refreshSnapshots().catch((error) => {
+        if (this.isCurrent(epoch) && error?.name !== 'AbortError') this.publish({ error })
+      })
     }
     if (frame.type === 'error') {
       const error = new Error(frame.message || 'The live connection reported an error.')

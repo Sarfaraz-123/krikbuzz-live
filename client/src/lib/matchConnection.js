@@ -1,3 +1,11 @@
+import {
+  validChatMessage,
+  validCommentaryUpdate,
+  validInningsSummary,
+  validLeaderboardUpdate,
+  validSyncError,
+} from './matchProtocol.js'
+
 const PERMANENT_ERROR_CODES = new Set(['invalid_cursor', 'match_not_found', 'unsupported_message'])
 const CLIENT_RECOVERY_CLOSE_CODE = 4001
 const defaultTimers = {
@@ -253,7 +261,7 @@ export class MatchConnection {
     }
 
     if (frame.type === 'leaderboard_update') {
-      if (frame.matchId !== this.matchId || !validCursor(frame.lastSeq) || !Array.isArray(frame.leaderboard)) {
+      if (!validLeaderboardUpdate(frame, this.matchId)) {
         throw new Error('Leaderboard update did not match this match connection')
       }
       // Ranking frames are independent of delivery replay and never advance the
@@ -264,14 +272,7 @@ export class MatchConnection {
     }
 
     if (frame.type === 'commentary_update') {
-      const item = frame.commentary
-      if (frame.matchId !== this.matchId || !validCursor(frame.seq) || frame.seq < 1 ||
-        !validCursor(frame.cycle) || frame.cycle < 1 || !validCursor(frame.innings) || frame.innings < 1 ||
-        !validCursor(frame.over) || frame.over < 1 || !validCursor(frame.ball) || frame.ball < 1 ||
-        typeof item?.text !== 'string' || item.text.trim().length < 1 || item.text.length > 180 ||
-        !['ai', 'fallback'].includes(item.source) ||
-        (item.source === 'ai' ? item.fallbackReason !== null : typeof item.fallbackReason !== 'string') ||
-        typeof item.generatedAt !== 'string' || !Number.isFinite(Date.parse(item.generatedAt))) {
+      if (!validCommentaryUpdate(frame, this.matchId)) {
         throw new Error('Commentary update did not match this match connection')
       }
       // Commentary uses the delivery sequence only as a target key. It never
@@ -281,8 +282,25 @@ export class MatchConnection {
     }
 
     if (frame.type === 'commentary_sync_error') {
-      if (frame.matchId !== this.matchId || typeof frame.message !== 'string') {
+      if (!validSyncError(frame, this.matchId, 'commentary_sync_error')) {
         throw new Error('Commentary recovery error did not match this match connection')
+      }
+      this.onMessage(frame)
+      return
+    }
+
+    if (frame.type === 'innings_summary') {
+      if (!validInningsSummary(frame, this.matchId)) {
+        throw new Error('Innings summary did not match this match connection')
+      }
+      // Summary replay is independent of the match-wide delivery sequence.
+      this.onMessage(frame)
+      return
+    }
+
+    if (frame.type === 'innings_summary_sync_error') {
+      if (!validSyncError(frame, this.matchId, 'innings_summary_sync_error')) {
+        throw new Error('Innings summary recovery error did not match this match connection')
       }
       this.onMessage(frame)
       return
@@ -291,11 +309,7 @@ export class MatchConnection {
     if (frame.type === 'chat_message') {
       const message = frame.message
       if (message?.moderationStatus === 'pending' || message?.moderationStatus === 'rejected') return
-      if (frame.matchId !== this.matchId || message?.matchId !== this.matchId || !validCursor(message?.id) || message.id < 1 ||
-        typeof message.text !== 'string' || message.text.length < 1 || message.text.length > 500 ||
-        message.moderationStatus !== 'approved' ||
-        !validCursor(message.user?.id) || typeof message.user?.name !== 'string' ||
-        typeof message.createdAt !== 'string' || !Number.isFinite(Date.parse(message.createdAt))) {
+      if (!validChatMessage(frame, this.matchId)) {
         throw new Error('Chat update did not match this match connection')
       }
       // Chat has its own persisted message-id cursor and does not participate
@@ -317,6 +331,9 @@ export class MatchConnection {
       return
     }
 
+    // Forward-compatible servers may mark an extension frame as non-critical.
+    // Unknown frames without this explicit marker remain protocol errors.
+    if (frame.critical === false) return
     throw new Error(`Unsupported WebSocket frame type: ${frame.type}`)
   }
 

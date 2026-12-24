@@ -133,6 +133,7 @@ async function startHarness({
   preflightLookup,
   findBalls,
   findCommentaryRows,
+  summaryRows = [],
   subscribe,
   ...hubOptions
 } = {}) {
@@ -158,6 +159,7 @@ async function startHarness({
     })),
     match: { findUnique: ({ where }) => lookupBeforeUpgrade(where.id) },
     ball: { findMany: (query) => query.where.commentarySource ? queryCommentaryRows(query) : queryBalls(query) },
+    inningsSummary: { findMany: vi.fn(async ({ where }) => summaryRows.filter((row) => row.matchId === where.matchId)) },
     $transaction: (callback, _options) => callback({
       match: { findUnique: ({ where }) => lookupBoundary(where.id) },
       ball: { findMany: queryBalls },
@@ -210,6 +212,38 @@ afterEach(async () => {
 })
 
 describe('WebSocket replay and live delivery hub', () => {
+  it('replays innings summaries as separate events without changing the delivery cursor', async () => {
+    const summaryRows = [{
+      matchId: 'demo', cycle: 2, inningsNumber: 1,
+      highlights: ['Team scored 10/1.', 'Player made 8 runs.', 'One four was recorded.'],
+      source: 'fallback', fallbackReason: 'quota_exhausted', generatedAt: new Date('2026-12-24T12:00:00.000Z'),
+    }]
+    const { url } = await startHarness({ matchStates: { demo: 0 }, summaryRows })
+    const { socket } = await connectAndSync(`${url}/ws?matchId=demo&since=0`)
+    const summary = await nextMessage(socket)
+
+    expect(summary).toMatchObject({ type: 'innings_summary', matchId: 'demo', cycle: 2, innings: 1, source: 'fallback', highlights: summaryRows[0].highlights })
+    expect(summary.generatedAt).toBe('2026-12-24T12:00:00.000Z')
+    expect(harnesses.at(-1).hub.getClientCount('demo')).toBe(1)
+    socket.close()
+  })
+
+  it('broadcasts a newly published summary as a live control event without advancing ball seq', async () => {
+    const { url, hub } = await startHarness({ matchStates: { demo: 0 } })
+    const { socket } = await connectAndSync(`${url}/ws?matchId=demo&since=0`)
+    const summary = {
+      type: 'innings_summary', matchId: 'demo', cycle: 3, innings: 2,
+      highlights: ['India scored 168/8.', 'Asha Batter led with 50 runs.', 'Ravi Bowler took 3 wickets.'],
+      source: 'ai', fallbackReason: null, generatedAt: new Date('2026-12-24T12:00:00.000Z').toISOString(),
+    }
+    publishMatchEvent(summary)
+    const received = await nextMessage(socket)
+
+    expect(received).toEqual(summary)
+    expect(hub.getClientCount('demo')).toBe(1)
+    socket.close()
+  })
+
   it('replays only sequences greater than since in strict order, then marks synchronization complete', async () => {
     const history = [1, 2, 3, 4].map((seq) => persistedBall('demo', seq))
     const { url } = await startHarness({ matchStates: { demo: 4 }, ballRows: history })

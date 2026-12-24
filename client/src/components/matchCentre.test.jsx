@@ -314,6 +314,20 @@ describe('match-centre presentation', () => {
     expect(currentOver).not.toContain('>4</span>')
   })
 
+  it('renders persisted innings highlights with their AI or fallback source', () => {
+    const summary = {
+      matchId: 'demo', cycle: 3, innings: 1,
+      highlights: ['India finished on 168/8.', 'Asha Batter led the scoring with 50 runs.', 'Ravi Bowler took 3 wickets.'],
+      source: 'fallback', fallbackReason: 'provider_unavailable', generatedAt: '2026-12-24T12:00:00.000Z',
+    }
+    const html = render(<DeliveryFeed balls={[]} match={demoMatch} inningsSummaries={[summary]} />)
+    expect(html).toContain('Data-based fallback')
+    expect(html).toContain('India finished on 168/8.')
+    expect(html).toContain('Asha Batter led the scoring with 50 runs.')
+    expect(html).toContain('Ravi Bowler took 3 wickets.')
+    expect(html.match(/<li>Asha Batter|<li>India finished|<li>Ravi Bowler/g)).toHaveLength(3)
+  })
+
   it('places the innings summary between second-innings and first-innings deliveries', () => {
     const first = { ...demoMatch.innings[0], cycle: 1, status: 'completed', runs: 168, wickets: 7, overs: '20.0' }
     const second = { ...demoMatch.innings[1], cycle: 1, status: 'live', runs: 0, wickets: 0, overs: '0.0', target: 169 }

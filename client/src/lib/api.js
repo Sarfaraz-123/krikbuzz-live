@@ -29,6 +29,12 @@ function isScore(value, { requireCycle = true } = {}) {
 }
 
 function isMatch(value) {
+  const validInningsSummaries = value?.inningsSummaries === undefined || (Array.isArray(value.inningsSummaries) &&
+    value.inningsSummaries.length <= 40 && value.inningsSummaries.every((summary) => summary?.matchId === value.id &&
+      Number.isSafeInteger(summary.cycle) && summary.cycle > 0 && Number.isSafeInteger(summary.innings) && [1, 2].includes(summary.innings) &&
+      Array.isArray(summary.highlights) && summary.highlights.length === 3 && summary.highlights.every((highlight) => typeof highlight === 'string' && highlight.length > 0 && highlight.length <= 240) &&
+      ['ai', 'fallback'].includes(summary.source) && (summary.source === 'ai' ? summary.fallbackReason === null : typeof summary.fallbackReason === 'string') &&
+      typeof summary.generatedAt === 'string' && Number.isFinite(Date.parse(summary.generatedAt))))
   const validCycleSummaries = value?.recentCycleSummaries === undefined || (Array.isArray(value.recentCycleSummaries) &&
     value.recentCycleSummaries.every((summary) => typeof summary?.status === 'string' && Number.isSafeInteger(summary.cycle) &&
       typeof summary.result === 'string' && (summary.completedAt === null || (typeof summary.completedAt === 'string' && Number.isFinite(Date.parse(summary.completedAt)))) && Array.isArray(summary.innings) &&
@@ -37,7 +43,7 @@ function isMatch(value) {
     (typeof value.nextCycleAt === 'string' && Number.isFinite(Date.parse(value.nextCycleAt)))
   return Boolean(value && typeof value.id === 'string' && typeof value.status === 'string' && Number.isSafeInteger(value.currentCycle) &&
     Number.isSafeInteger(value.lastSeq) && isTeam(value.teamA) && isTeam(value.teamB) && (value.scoreboard === null || isScore(value.scoreboard)) &&
-    validCycleSummaries && validNextCycleAt)
+    validCycleSummaries && validInningsSummaries && validNextCycleAt)
 }
 
 function isPlayer(value) {
@@ -217,6 +223,17 @@ export function createApiClient({
       const body = await request(`/api/matches/${encodeURIComponent(id)}/leaderboard`, options)
       requireShape(body?.matchId === id && Array.isArray(body.leaderboard) && body.leaderboard.every(isLeaderboardRow), 'The leaderboard response is malformed.')
       return body.leaderboard
+    },
+    async askMatch(id, question, options = {}) {
+      if (typeof question !== 'string' || question.trim().length < 3 || question.trim().length > 300) {
+        throw new TypeError('Question must contain 3 to 300 characters')
+      }
+      const body = await request(`/api/matches/${encodeURIComponent(id)}/ask`, {
+        ...options, method: 'POST', body: { question: question.trim() },
+      })
+      requireShape(typeof body?.answer === 'string' && body.answer.length > 0 && body.answer.length <= 4_000,
+        'The Ask the Match response is malformed.')
+      return body.answer
     },
     async getChatMessages(id, { limit = 50, beforeId, afterId, signal } = {}) {
       if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100 || (beforeId !== undefined && afterId !== undefined)) {

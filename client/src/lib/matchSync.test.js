@@ -137,6 +137,25 @@ async function waitFor(predicate) {
 }
 
 describe('match REST and WebSocket synchronization', () => {
+  it('applies and deduplicates innings summary events without advancing the ball cursor', async () => {
+    const harness = createHarness()
+    harness.session.start()
+    await waitFor(() => harness.connections.length === 1)
+    const frame = {
+      type: 'innings_summary', matchId: 'demo', cycle: 1, innings: 1,
+      highlights: ['India scored 168/8.', 'Asha Batter led with 50 runs.', 'Ravi Bowler took 3 wickets.'],
+      source: 'ai', fallbackReason: null, generatedAt: '2026-12-24T12:00:00.000Z',
+    }
+    harness.connections[0].frame(frame)
+    harness.connections[0].frame(frame)
+
+    const state = harness.session.getSnapshot()
+    expect(state.inningsSummaries).toEqual([frame])
+    expect(state.match.inningsSummaries).toEqual([frame])
+    expect(state.streamCursor).toBe(10)
+    harness.session.stop()
+  })
+
   it('shows pending commentary only for a new live delivery and clears it on the persisted update', async () => {
     const harness = createHarness()
     harness.session.start()

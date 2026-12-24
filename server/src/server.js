@@ -9,6 +9,7 @@ import { describeConnectionUrl, flushDiagnosticLog, logDiagnostic, safeErrorCate
 import { startSimulator, stopSimulator } from './simulator/runner.js'
 import { createWebSocketHub } from './services/websocketHub.js'
 import { commentaryPersistence } from './services/commentaryPersistence.js'
+import { inningsSummaryService } from './services/inningsSummary.js'
 
 function listen(server, port) {
   return new Promise((resolveListen, reject) => {
@@ -33,6 +34,7 @@ export async function startServer({
   simulatorStarter = startSimulator,
   simulatorStopper = stopSimulator,
   commentaryPersistenceService = commentaryPersistence,
+  inningsSummaryWorker = inningsSummaryService,
   disconnect = disconnectPrisma,
   appFactory = createApp,
   httpServerFactory = createServer,
@@ -49,6 +51,7 @@ export async function startServer({
   let simulatorStarted = false
   let simulatorStartupPromise
   let commentaryPersistenceStarted = false
+  let inningsSummaryStarted = false
 
   async function shutdown(signal) {
     if (shutdownPromise) return shutdownPromise
@@ -66,6 +69,11 @@ export async function startServer({
         if (simulatorStarted) await simulatorStopper('demo')
       } catch (error) {
         shutdownError = error
+      }
+      try {
+        if (inningsSummaryStarted) await inningsSummaryWorker.stop()
+      } catch (error) {
+        shutdownError ??= error
       }
       try {
         if (commentaryPersistenceStarted) await commentaryPersistenceService.stop()
@@ -112,6 +120,8 @@ export async function startServer({
     }
     commentaryPersistenceStarted = true
     await commentaryPersistenceService.start('demo')
+    inningsSummaryStarted = true
+    await inningsSummaryWorker.start('demo')
     simulatorStartupPromise = Promise.resolve()
       .then(() => simulatorStarter('demo'))
       .then((started) => {

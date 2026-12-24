@@ -100,23 +100,24 @@ model Match {
 }
 
 model Innings {
-  id            Int           @id @default(autoincrement())
+  id            Int             @id @default(autoincrement())
   matchId       String
   cycle         Int
   number        Int
   battingTeamId Int
-  runs          Int           @default(0)
-  wickets       Int           @default(0)
-  legalBalls    Int           @default(0)
+  runs          Int             @default(0)
+  wickets       Int             @default(0)
+  legalBalls    Int             @default(0)
   target        Int?
-  status        InningsStatus @default(live)
+  status        InningsStatus   @default(live)
   result        String?
-  startedAt     DateTime      @default(now())
+  startedAt     DateTime        @default(now())
   completedAt   DateTime?
-  match         Match         @relation(fields: [matchId], references: [id], onDelete: Cascade)
-  battingTeam   Team          @relation(fields: [battingTeamId], references: [id])
+  match         Match           @relation(fields: [matchId], references: [id], onDelete: Cascade)
+  battingTeam   Team            @relation(fields: [battingTeamId], references: [id])
   balls         Ball[]
   predictions   Prediction[]
+  summary       InningsSummary?
 
   @@unique([matchId, cycle, number])
   @@index([matchId, cycle, status])
@@ -185,4 +186,20 @@ model Message {
 
   @@index([matchId, createdAt])
   @@index([userId, createdAt])
+}
+
+model InningsSummary {
+  id             Int              @id @default(autoincrement())
+  matchId        String
+  cycle          Int
+  inningsNumber  Int
+  inningsId      Int              @unique
+  highlights     Json
+  source         CommentarySource
+  fallbackReason String?
+  generatedAt    DateTime         @default(now())
+  innings        Innings          @relation(fields: [inningsId], references: [id], onDelete: Cascade)
+
+  @@unique([matchId, cycle, inningsNumber])
+  @@index([matchId, cycle])
 }

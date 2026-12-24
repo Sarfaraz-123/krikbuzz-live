@@ -255,6 +255,27 @@
 .prediction-history-row small { color: var(--muted); font-size: 9px; }
 .prediction-history-row .prediction-points { color: var(--brand-hover); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 
+/* Ask the Match is independent of score synchronization and uses the same fan-facing surface. */
+.ask-match-panel { display: grid; gap: 10px; margin-top: 14px; padding: 16px; }
+.ask-match-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.ask-match-heading .eyebrow { margin-bottom: 3px; }
+.ask-match-heading h2 { display: flex; align-items: center; gap: 7px; margin: 0; color: var(--text); font-size: 17px; font-weight: 760; }
+.ask-match-heading h2 svg { color: var(--brand-hover); }
+.ask-match-heading p:last-child { margin: 3px 0 0; color: var(--muted); font-size: 10px; }
+.ask-match-form { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
+.ask-match-form input { width: 100%; min-width: 0; min-height: 41px; padding: 8px 11px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface); color: var(--text); font: inherit; font-size: 11px; }
+.ask-match-form input:focus-visible { outline: 3px solid var(--brand); outline-offset: 2px; }
+.ask-match-form button { display: inline-flex; align-items: center; justify-content: center; gap: 7px; min-width: 76px; min-height: 41px; padding: 8px 13px; border: 1px solid var(--brand-hover); border-radius: 9px; background: var(--brand-hover); color: var(--on-dark); font-size: 11px; font-weight: 750; cursor: pointer; }
+.ask-match-form button:disabled, .ask-match-suggestions button:disabled { border-color: var(--line); background: var(--surface-highlight); color: var(--muted); cursor: not-allowed; }
+.ask-match-suggestions { display: flex; flex-wrap: wrap; gap: 6px; }
+.ask-match-suggestions button { min-height: 31px; padding: 5px 9px; border: 1px solid var(--line); border-radius: 999px; background: var(--surface); color: var(--brand-hover); font-size: 9px; font-weight: 650; cursor: pointer; }
+.ask-match-suggestions button:hover { border-color: var(--brand); background: var(--surface-highlight); }
+.ask-match-response { min-height: 16px; }
+.ask-match-state, .ask-match-answer, .ask-match-error { margin: 0; color: var(--muted); font-size: 11px; line-height: 1.5; }
+.ask-match-answer { padding: 10px 11px; border: 1px solid var(--accent-border); border-radius: 9px; background: var(--surface-highlight); color: var(--text); }
+.ask-match-error { padding: 9px 10px; border: 1px solid var(--red-border); border-radius: 9px; background: var(--red-soft); color: var(--red-ink); }
+.ask-match-form button:focus-visible, .ask-match-suggestions button:focus-visible { outline: 3px solid var(--brand); outline-offset: 2px; }
+
 /* Public match chat; messages remain plain text in React. */
 .chat-panel { margin-top: 14px; padding: 16px; }
 .chat-heading { align-items: center; margin-bottom: 10px; }
@@ -383,6 +404,8 @@
 .load-more-button:hover { border-color: var(--brand); background: var(--surface-highlight); }
 .lifecycle-item { display: flex; align-items: flex-start; gap: 10px; margin: 7px 0; padding: 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--slate-50); color: var(--text); }
 .lifecycle-item > svg { flex: 0 0 auto; margin-top: 1px; color: var(--brand); }
+.lifecycle-innings-summary { border-color: var(--line); background: var(--surface); }
+.innings-summary-highlights { display: grid; gap: 3px; margin: 2px 0 0; padding-left: 17px; color: var(--text); font-size: 10px; line-height: 1.45; }
 .lifecycle-completion { border-color: var(--result-border); background: var(--result); }
 .lifecycle-completion > svg { color: var(--extra); }
 .lifecycle-body { display: grid; min-width: 0; gap: 4px; }

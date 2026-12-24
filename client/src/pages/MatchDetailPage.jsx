@@ -7,6 +7,7 @@ import { Scoreboard } from '../components/Scoreboard.jsx'
 import { MessagePanel } from '../components/StatusIndicator.jsx'
 import { PredictionPanel } from '../components/PredictionPanel.jsx'
 import { ChatPanel } from '../components/ChatPanel.jsx'
+import { AskMatchPanel } from '../components/AskMatchPanel.jsx'
 import { useMatchSync } from '../lib/useMatchSync.js'
 
 function RetryButton({ onRetry }) {
@@ -82,9 +83,10 @@ export function MatchDetailView({ match, scorecard, balls = [], status, error, h
           <Scorecard scorecard={scorecard} />
         </section>
         <section className="view-panel commentary-panel" id="match-panel-commentary" data-active={activeView === 'commentary'} aria-label="Commentary view">
-          <DeliveryFeed balls={balls} match={match} />
+          <DeliveryFeed balls={balls} match={match} inningsSummaries={match.inningsSummaries ?? []} />
           {historyError && <p className="history-warning" role="status">Recent delivery history could not be loaded. Live deliveries will continue to appear. <button type="button" onClick={onRetryHistory}>Retry history</button></p>}
           {historyLoading && balls.length === 0 && <p className="history-loading" role="status">Loading recent delivery history…</p>}
+          <AskMatchPanel key={`${match.id}:${match.currentCycle}`} matchId={match.id} />
           <ChatPanel matchId={match.id} status={status} syncVersion={syncVersion} session={session} />
         </section>
       </div>

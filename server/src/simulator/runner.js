@@ -3,6 +3,7 @@ import { logSafeError } from '../logging.js'
 import { publishBall, publishMatchEvent } from '../services/ballBus.js'
 import { serializeBallEvent } from '../services/ballEvent.js'
 import { enqueueDeliveryCommentary } from '../services/commentaryQueue.js'
+import { enqueueInningsSummary } from '../services/inningsSummary.js'
 import { settleOverPredictions } from '../services/predictions.js'
 import { createRequestId, logDiagnostic, measureDatabaseOperation, monotonicNow, monotonicNs, runMeasuredTransaction } from '../diagnostics.js'
 import { applyDelivery } from './scoring.js'
@@ -278,6 +279,7 @@ async function persistNextDelivery(matchId, deliveryPicker, playerNames, players
         bowler: { id: state.bowlerId, name: playerNames.get(state.bowlerId) },
       }, state.inningsNumber),
       matchCompleted,
+      inningsCompleted: score.inningsComplete,
       leaderboardEvent,
       seq,
       cycle: state.cycle,
@@ -337,6 +339,7 @@ export async function startSimulator(matchId = 'demo', options = {}) {
     lastCommittedMeta: undefined,
     failureSinceLastCommit: false,
     retryAttempt: 0,
+    enqueueSummary: options.enqueueSummary ?? enqueueInningsSummary,
   }
   runners.set(matchId, runner)
   let initialMatch
@@ -488,6 +491,16 @@ export async function startSimulator(matchId = 'demo', options = {}) {
         const publishStartedAt = clock()
         const publishedAtNs = monotonicNs()
         publishCommittedBall(result.event)
+        if (result.inningsCompleted) {
+          queueMicrotask(() => {
+            try {
+              Promise.resolve(runner.enqueueSummary({ matchId, cycle: result.cycle, innings: result.innings }))
+                .catch((error) => logSafeError('Innings summary enqueue failed', error))
+            } catch (error) {
+              logSafeError('Innings summary enqueue failed', error)
+            }
+          })
+        }
         if (result.leaderboardEvent) publishMatchEvent({ ...result.leaderboardEvent, lastSeq: result.seq })
         logDiagnostic({
           event: 'simulator.event_published', matchId, seq: result.seq,

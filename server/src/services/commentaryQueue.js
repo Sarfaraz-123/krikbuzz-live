@@ -1,4 +1,4 @@
-import { aiService } from './aiService.js'
+import { aiCoordinator } from './aiCoordinator.js'
 import { publishCommentary } from './commentaryBus.js'
 
 const DEFAULTS = Object.freeze({ batchSize: 3, flushMs: 1_000, concurrency: 1, capacity: 100 })
@@ -18,7 +18,7 @@ export function readCommentaryQueueConfig(env = process.env) {
   }
 }
 
-export function createCommentaryGenerator({ ai = aiService, env = process.env } = {}) {
+export function createCommentaryGenerator({ ai = aiCoordinator, env = process.env } = {}) {
   return async function generateCommentaryBatch(request) {
     let primary
     try {
@@ -26,6 +26,7 @@ export function createCommentaryGenerator({ ai = aiService, env = process.env } 
         ...request,
         provider: 'groq',
         model: env.AI_COMMENTARY_GROQ_MODEL || 'openai/gpt-oss-20b',
+        priority: 'normal',
       })
     } catch {
       primary = { ok: false, reason: 'provider_error' }
@@ -37,6 +38,7 @@ export function createCommentaryGenerator({ ai = aiService, env = process.env } 
         ...request,
         provider: 'openrouter',
         model: env.AI_COMMENTARY_OPENROUTER_MODEL || 'openrouter/free',
+        priority: 'normal',
       })
       if (fallback?.ok) return fallback
       return { ok: false, reason: `groq_${primary.reason ?? 'failed'}_openrouter_${fallback?.reason ?? 'failed'}` }
@@ -248,7 +250,7 @@ function parseCommentaries(text, deliveries) {
 }
 
 export function createCommentaryQueue({
-  ai = aiService,
+  ai = aiCoordinator,
   publish = publishCommentary,
   env = process.env,
   config = readCommentaryQueueConfig(env),
@@ -368,6 +370,15 @@ export function createCommentaryQueue({
     }
     if (!recovery) lastSeqByMatch.set(delivery.matchId, delivery.seq)
     stats.enqueued += 1
+    if (recovery) {
+      // Restart recovery is intentionally quota-free. The stored delivery is
+      // authoritative, so publish a labelled fallback rather than spending
+      // shared free-provider quota on old commentary backlog.
+      queuedKeys.add(key)
+      enqueueFallback(delivery, 'restart_recovery')
+      scheduleMicrotask(() => queuedKeys.delete(key))
+      return true
+    }
     if (!recovery && previousSeq !== undefined && delivery.seq !== previousSeq + 1) {
       stats.sequenceGaps += 1
       enqueueFallback(delivery, 'source_sequence_gap')

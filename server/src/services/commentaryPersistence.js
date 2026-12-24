@@ -61,11 +61,23 @@ export function createCommentaryPersistence({
   const inFlightWrites = new Set()
   const pendingResults = []
   const scheduledKeys = new Set()
+  const idleWaiters = new Set()
   let unsubscribe = null
   let recoveryTimer = null
   let recovering = null
   let recoveryMatchId = 'demo'
   let stopped = false
+
+  function notifyIfIdle() {
+    if (pendingResults.length > 0 || inFlightWrites.size > 0) return
+    for (const resolve of idleWaiters) resolve()
+    idleWaiters.clear()
+  }
+
+  function waitForPersistenceIdle() {
+    if (pendingResults.length === 0 && inFlightWrites.size === 0) return Promise.resolve()
+    return new Promise((resolve) => idleWaiters.add(resolve))
+  }
 
   function scheduleRecovery() {
     if (stopped || recoveryTimer !== null) return
@@ -143,7 +155,7 @@ export function createCommentaryPersistence({
   }
 
   function pumpPersistence() {
-    while (!stopped && inFlightWrites.size < MAX_PERSISTENCE_CONCURRENCY && pendingResults.length > 0) {
+    while (inFlightWrites.size < MAX_PERSISTENCE_CONCURRENCY && pendingResults.length > 0) {
       const result = pendingResults.shift()
       const key = `${result.matchId}:${result.seq}`
       const task = persist(result).catch((error) => {
@@ -153,6 +165,7 @@ export function createCommentaryPersistence({
         inFlightWrites.delete(task)
         scheduledKeys.delete(key)
         pumpPersistence()
+        notifyIfIdle()
       })
       inFlightWrites.add(task)
     }
@@ -162,23 +175,44 @@ export function createCommentaryPersistence({
     if (stopped) return 0
     if (recovering) return recovering
     recovering = (async () => {
-      const rows = await prismaProvider().ball.findMany({
-        where: { matchId, commentarySource: null },
-        orderBy: { seq: 'desc' },
-        take: limit,
-        include: {
-          innings: { select: { number: true } },
-          striker: { select: { id: true, name: true } },
-          nonStriker: { select: { id: true, name: true } },
-          bowler: { select: { id: true, name: true } },
-        },
+      const prisma = prismaProvider()
+      const latest = await prisma.ball.findMany({
+        where: { matchId }, orderBy: { seq: 'desc' }, take: 1, select: { seq: true },
       })
+      const highWaterSeq = latest[0]?.seq ?? 0
+      const queueCapacity = queue.getStats?.().capacity ?? limit
+      const pageSize = Math.max(1, Math.min(limit, queueCapacity, PERSISTENCE_QUEUE_CAPACITY))
+      let cursor = 0
+      let selected = 0
       let enqueued = 0
-      for (const ball of rows.reverse()) {
-        const event = serializeBallEvent(ball)
-        if (queue.enqueueRecovered(event)) enqueued += 1
+      let pages = 0
+      while (!stopped && cursor < highWaterSeq) {
+        const rows = await prisma.ball.findMany({
+          where: { matchId, commentarySource: null, seq: { gt: cursor, lte: highWaterSeq } },
+          orderBy: { seq: 'asc' },
+          take: pageSize,
+          include: {
+            innings: { select: { number: true } },
+            striker: { select: { id: true, name: true } },
+            nonStriker: { select: { id: true, name: true } },
+            bowler: { select: { id: true, name: true } },
+          },
+        })
+        if (rows.length === 0) break
+        selected += rows.length
+        cursor = rows.at(-1).seq
+        pages += 1
+        for (const ball of rows) {
+          const event = serializeBallEvent(ball)
+          if (queue.enqueueRecovered(event)) enqueued += 1
+        }
+        // Drain each bounded page before reading another, avoiding an
+        // unbounded AI or persistence backlog during restart recovery.
+        await queue.flush?.()
+        await waitForPersistenceIdle()
+        if (rows.length < pageSize) break
       }
-      logDiagnostic({ event: 'commentary.recovery_scan', matchId, selected: rows.length, enqueued, limit })
+      logDiagnostic({ event: 'commentary.recovery_scan', matchId, selected, enqueued, pages, pageSize, highWaterSeq })
       return enqueued
     })().catch((error) => {
       logDiagnostic({
@@ -198,12 +232,10 @@ export function createCommentaryPersistence({
     if (stopped) throw new Error('Commentary persistence has been stopped')
     recoveryMatchId = matchId
     if (!unsubscribe) unsubscribe = subscribe(onCommentary)
-    try {
-      return await recoverPending(matchId)
-    } catch (error) {
-      logSafeError('Initial commentary recovery failed', error)
-      return 0
-    }
+    // Recovery is durable background work. The simulator can start promptly;
+    // each page is still processed sequentially and boundedly.
+    void recoverPending(matchId).catch((error) => logSafeError('Initial commentary recovery failed', error))
+    return 0
   }
 
   async function stop() {
@@ -212,6 +244,7 @@ export function createCommentaryPersistence({
     unsubscribe = null
     if (recoveryTimer !== null) clearTimeout(recoveryTimer)
     recoveryTimer = null
+    if (recovering) await Promise.allSettled([recovering])
     while (pendingResults.length > 0 || inFlightWrites.size > 0) {
       if (inFlightWrites.size > 0) await Promise.allSettled([...inFlightWrites])
       else {

@@ -11,6 +11,21 @@ const REPLAY_BATCH_SIZE = 100
 const REPLAY_CACHE_EVENTS = 1_000
 const SYNC_CHAT_EVENT_LIMIT = 1_000
 const COMMENTARY_REPLAY_LIMIT = 100
+const INNINGS_SUMMARY_REPLAY_LIMIT = 40
+
+function validInningsSummary(event) {
+  return event?.type === 'innings_summary' && typeof event.matchId === 'string' &&
+    Number.isSafeInteger(event.cycle) && event.cycle > 0 && Number.isSafeInteger(event.innings) && [1, 2].includes(event.innings) &&
+    Array.isArray(event.highlights) && event.highlights.length === 3 &&
+    event.highlights.every((highlight) => typeof highlight === 'string' && highlight.trim().length > 0 && highlight.length <= 240) &&
+    ['ai', 'fallback'].includes(event.source) &&
+    (event.source === 'ai' ? event.fallbackReason === null : typeof event.fallbackReason === 'string') &&
+    typeof event.generatedAt === 'string' && Number.isFinite(Date.parse(event.generatedAt))
+}
+
+function controlEventKey(event) {
+  return event.type === 'innings_summary' ? `${event.type}:${event.cycle}:${event.innings}` : event.type
+}
 
 function rejectUpgrade(socket, status, message) {
   if (socket.destroyed) return
@@ -339,6 +354,7 @@ export function createWebSocketHub({
       for (const state of [...clients]) sendFrameToClient(state, payload)
       return
     }
+    if (event.type === 'innings_summary' && !validInningsSummary(event)) return
     if (event.type === 'chat_message' &&
         (event.message?.matchId !== event.matchId || event.message?.moderationStatus !== 'approved')) return
     const clients = clientsByMatch.get(event.matchId)
@@ -363,7 +379,7 @@ export function createWebSocketHub({
           state.chatBufferedBytes += bytes
         } else {
           // Lifecycle snapshots such as leaderboard updates are coalescible.
-          state.controlEvents.set(event.type, payload)
+          state.controlEvents.set(controlEventKey(event), payload)
         }
       }
     }
@@ -422,6 +438,44 @@ export function createWebSocketHub({
         type: 'commentary_sync_error',
         matchId: state.matchId,
         message: 'Stored commentary could not be recovered. Refresh recent delivery history to retry.',
+      }))
+    }
+  }
+
+  function serializeInningsSummary(row) {
+    const frame = {
+      type: 'innings_summary',
+      matchId: row.matchId,
+      cycle: row.cycle,
+      innings: row.inningsNumber,
+      highlights: row.highlights,
+      source: row.source,
+      fallbackReason: row.fallbackReason ?? null,
+      generatedAt: row.generatedAt instanceof Date ? row.generatedAt.toISOString() : new Date(row.generatedAt).toISOString(),
+    }
+    return validInningsSummary(frame) ? frame : null
+  }
+
+  async function replayInningsSummaries(state) {
+    if (state.closed || state.headSeq == null || !prismaProvider().inningsSummary) return
+    try {
+      const rows = await prismaProvider().inningsSummary.findMany({
+        where: { matchId: state.matchId },
+        orderBy: [{ cycle: 'desc' }, { inningsNumber: 'desc' }],
+        take: INNINGS_SUMMARY_REPLAY_LIMIT,
+      })
+      if (state.closed) return
+      for (const row of rows.reverse()) {
+        const frame = serializeInningsSummary(row)
+        if (frame && !sendFrameToClient(state, JSON.stringify(frame))) return
+      }
+    } catch (error) {
+      if (state.closed) return
+      logSafeError('WebSocket innings summary replay failed', error)
+      sendFrameToClient(state, JSON.stringify({
+        type: 'innings_summary_sync_error',
+        matchId: state.matchId,
+        message: 'Stored innings summaries could not be recovered. Refresh match details to retry.',
       }))
     }
   }
@@ -588,6 +642,7 @@ export function createWebSocketHub({
       if (!await replayHistory(state, match.lastSeq)) return
       if (!await drainBufferedEvents(state)) return
       void replayCommentary(state)
+      void replayInningsSummaries(state)
       logDiagnostic({
         event: 'websocket.replay_complete', matchId: state.matchId, since: state.since,
         headSeq: state.lastSentSeq, count: state.replayEvents ?? 0,

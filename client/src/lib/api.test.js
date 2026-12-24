@@ -122,6 +122,25 @@ describe('frontend API client', () => {
     expect(fetchImpl.mock.calls[4][1].method).toBe('PATCH')
   })
 
+  it('posts a bounded Ask the Match question and validates the answer contract', async () => {
+    const fetchImpl = vi.fn().mockResolvedValueOnce(response({ answer: 'India are 42/1 after 5.0 overs.' }))
+    const client = createApiClient({ fetchImpl, baseUrl: 'https://api.example' })
+    const controller = new AbortController()
+    await expect(client.askMatch('demo', '  What is the current score? ', { signal: controller.signal }))
+      .resolves.toBe('India are 42/1 after 5.0 overs.')
+    expect(fetchImpl).toHaveBeenCalledWith('https://api.example/api/matches/demo/ask', expect.objectContaining({
+      method: 'POST', signal: controller.signal, body: JSON.stringify({ question: 'What is the current score?' }),
+    }))
+    await expect(client.askMatch('demo', 'x')).rejects.toThrow('3 to 300 characters')
+
+    const completeFigures = 'Bowler (India): O 4.0, R 20, W 2, ECO 5.00. '.repeat(12)
+    const completeFiguresClient = createApiClient({ fetchImpl: vi.fn().mockResolvedValue(response({ answer: completeFigures })) })
+    await expect(completeFiguresClient.askMatch('demo', 'Show the bowling figures')).resolves.toBe(completeFigures)
+
+    const malformed = createApiClient({ fetchImpl: vi.fn().mockResolvedValue(response({ answer: ['not text'] })) })
+    await expect(malformed.askMatch('demo', 'What is the score?')).rejects.toMatchObject({ code: 'invalid_response' })
+  })
+
   it('exposes the server Retry-After value for chat rate-limit feedback', async () => {
     const client = createApiClient({ fetchImpl: vi.fn().mockResolvedValue(response(
       { error: 'You are sending messages too quickly.' }, { ok: false, status: 429, retryAfter: '7' },

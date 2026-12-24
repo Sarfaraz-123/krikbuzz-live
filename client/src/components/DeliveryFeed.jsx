@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { ArrowRight, Trophy } from 'lucide-react'
+import { ArrowRight, Sparkles, Trophy } from 'lucide-react'
 import { describeDelivery, formatDeliveryNotation } from '../lib/cricket.js'
 import { DeliveryIndicator } from './DeliveryIndicator.jsx'
 
@@ -11,18 +11,20 @@ function currentCycleSummary(match) {
   return { cycle: match.currentCycle, status: match.status, result: match.scoreboard?.result, innings: match.innings ?? [] }
 }
 
-function timelineItems(newestFirst, match) {
+function timelineItems(newestFirst, match, inningsSummaries = []) {
   const byCycle = new Map((match?.recentCycleSummaries ?? []).map((summary) => [summary.cycle, summary]))
   const current = currentCycleSummary(match)
   if (current) byCycle.set(current.cycle, current)
 
   const eventCycles = new Set(newestFirst.map((event) => event.cycle))
+  const aiCycles = new Set(inningsSummaries.map((summary) => summary.cycle))
   const currentCycle = match?.currentCycle
   const cycles = new Set(eventCycles)
   if (Number.isSafeInteger(currentCycle)) cycles.add(currentCycle)
   for (const cycle of byCycle.keys()) {
     if (eventCycles.has(cycle) || cycle === currentCycle - 1) cycles.add(cycle)
   }
+  for (const cycle of aiCycles) cycles.add(cycle)
 
   const orderedCycles = [...cycles].sort((left, right) => right - left)
   const items = []
@@ -39,6 +41,8 @@ function timelineItems(newestFirst, match) {
 
     for (const number of [2, 1]) {
       const deliveries = cycleEvents.filter((event) => event.innings === number)
+      const inningsSummary = inningsSummaries.find((item) => item.cycle === cycle && item.innings === number)
+      if (inningsSummary) items.push({ kind: 'innings-summary', summary: inningsSummary })
       if (deliveries.length > 0) {
         items.push({ kind: 'innings-label', cycle, innings: number, key: `innings:${cycle}:${number}` })
         items.push(...deliveries.map((event) => ({ kind: 'delivery', event })))
@@ -54,6 +58,20 @@ function timelineItems(newestFirst, match) {
     }
   }
   return items
+}
+
+function InningsSummaryCard({ summary }) {
+  return (
+    <li className="lifecycle-item lifecycle-innings-summary" aria-label={`Cycle ${summary.cycle}, innings ${summary.innings} summary`}>
+      <Sparkles size={17} aria-hidden="true" />
+      <div className="lifecycle-body">
+        <p className="lifecycle-kicker">Cycle {summary.cycle} <span>·</span> Innings {summary.innings} <span>·</span> {summary.source === 'ai' ? 'AI innings summary' : 'Data-based fallback'}</p>
+        <ul className="innings-summary-highlights">
+          {summary.highlights.map((highlight, index) => <li key={`${summary.cycle}:${summary.innings}:${index}`}>{highlight}</li>)}
+        </ul>
+      </div>
+    </li>
+  )
 }
 
 function visibleTimeline(items, visibleDeliveries, totalDeliveries) {
@@ -151,11 +169,11 @@ export function CurrentOver({ balls, match = null, onViewCommentary }) {
   )
 }
 
-export function DeliveryFeed({ balls, match = null }) {
+export function DeliveryFeed({ balls, match = null, inningsSummaries = match?.inningsSummaries ?? [] }) {
   const [visibleDeliveries, setVisibleDeliveries] = useState(INITIAL_DELIVERIES)
   const chronological = balls.slice(-50).sort((left, right) => left.seq - right.seq)
   const newestFirst = [...chronological].reverse()
-  const items = timelineItems(newestFirst, match)
+  const items = timelineItems(newestFirst, match, inningsSummaries)
   const deliveryCount = items.reduce((count, item) => count + Number(item.kind === 'delivery'), 0)
   const shownItems = visibleTimeline(items, visibleDeliveries, deliveryCount)
   const shownCount = Math.min(visibleDeliveries, deliveryCount)
@@ -177,6 +195,7 @@ export function DeliveryFeed({ balls, match = null }) {
           {shownItems.map((item) => {
             if (item.kind === 'completion') return <CompletionSummary key={`completion:${item.cycle}`} item={item} teams={teams} />
             if (item.kind === 'innings-transition') return <InningsTransition key={`innings-transition:${item.cycle}`} item={item} />
+            if (item.kind === 'innings-summary') return <InningsSummaryCard key={`innings-summary:${item.summary.cycle}:${item.summary.innings}`} summary={item.summary} />
             if (item.kind === 'cycle-start') {
               return <li className="lifecycle-separator" key={`cycle-start:${item.cycle}`}>New match started <span>·</span> Cycle {item.cycle} <span>·</span> {item.first.battingTeam.name} to bat</li>
             }

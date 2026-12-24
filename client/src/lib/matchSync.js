@@ -122,6 +122,23 @@ function validCommentaryUpdate(frame, matchId) {
     typeof item.generatedAt === 'string' && Number.isFinite(Date.parse(item.generatedAt)))
 }
 
+function validInningsSummary(frame, matchId) {
+  return Boolean(frame?.type === 'innings_summary' && frame.matchId === matchId && Number.isSafeInteger(frame.cycle) && frame.cycle > 0 &&
+    Number.isSafeInteger(frame.innings) && [1, 2].includes(frame.innings) && Array.isArray(frame.highlights) && frame.highlights.length === 3 &&
+    frame.highlights.every((highlight) => typeof highlight === 'string' && highlight.trim().length > 0 && highlight.length <= 240) &&
+    ['ai', 'fallback'].includes(frame.source) && (frame.source === 'ai' ? frame.fallbackReason === null : typeof frame.fallbackReason === 'string') &&
+    typeof frame.generatedAt === 'string' && Number.isFinite(Date.parse(frame.generatedAt)))
+}
+
+function mergeInningsSummaries(current, incoming) {
+  const byKey = new Map()
+  for (const item of [...current, ...incoming]) {
+    if (!item || typeof item.matchId !== 'string' || !Number.isSafeInteger(item.cycle) || !Number.isSafeInteger(item.innings)) continue
+    byKey.set(`${item.matchId}:${item.cycle}:${item.innings}`, item)
+  }
+  return [...byKey.values()].sort((left, right) => right.cycle - left.cycle || right.innings - left.innings).slice(0, 40)
+}
+
 function applyCommentary(ball, frame) {
   if (!ball || ball.matchId !== frame.matchId || ball.seq !== frame.seq || ball.cycle !== frame.cycle ||
     ball.innings !== frame.innings || ball.over !== frame.over || ball.ball !== frame.ball) return ball
@@ -177,6 +194,7 @@ export class MatchSyncSession {
       match: null,
       scorecard: null,
       balls: [],
+      inningsSummaries: [],
       streamCursor: 0,
       matchWatermark: null,
       scorecardWatermark: null,
@@ -237,6 +255,7 @@ export class MatchSyncSession {
         status: 'connecting',
         match: nextMatch,
         scorecard: nextScorecard,
+        inningsSummaries: mergeInningsSummaries(this.state.inningsSummaries, nextMatch?.inningsSummaries ?? []),
         matchWatermark: this.matchWatermark,
         scorecardWatermark: this.scorecardWatermark,
         streamCursor: this.streamCursor,
@@ -310,6 +329,11 @@ export class MatchSyncSession {
     if (frame.type === 'leaderboard_update' && frame.matchId === this.matchId) {
       this.publish({ leaderboardUpdate: frame })
     }
+    if (validInningsSummary(frame, this.matchId)) {
+      const inningsSummaries = mergeInningsSummaries(this.state.inningsSummaries, [frame])
+      const match = this.state.match ? { ...this.state.match, inningsSummaries } : this.state.match
+      this.publish({ inningsSummaries, match })
+    }
     if (frame.type === 'commentary_update') this.applyCommentaryUpdate(frame)
     if (frame.type === 'commentary_sync_error' && frame.matchId === this.matchId && validSeq(this.historySince)) {
       void this.loadHistory(this.historySince, epoch)
@@ -378,6 +402,7 @@ export class MatchSyncSession {
       this.publish({
         match: nextMatch,
         scorecard: nextScorecard,
+        inningsSummaries: mergeInningsSummaries(this.state.inningsSummaries, nextMatch?.inningsSummaries ?? []),
         matchWatermark: this.matchWatermark,
         scorecardWatermark: this.scorecardWatermark,
         error: null,

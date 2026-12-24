@@ -49,23 +49,43 @@ describe('commentary persistence', () => {
     expect(publish).toHaveBeenCalledOnce()
   })
 
-  it('recovers only a bounded recent set in ascending sequence order', async () => {
-    const rows = [18, 17, 16].map((seq) => ({
+  it('recovers restart backlog in ascending bounded pages through a fixed high-water mark', async () => {
+    const allRows = [16, 17, 18, 19, 20].map((seq) => ({
       matchId: 'demo', seq, cycle: 2, innings: { number: 1 }, overNumber: 3, ballNumber: seq - 14,
       striker: { id: 1, name: 'Batter' }, nonStriker: { id: 2, name: 'Partner' }, bowler: { id: 3, name: 'Bowler' },
       batRuns: 1, extras: 0, extraType: null, isLegal: true, isWicket: false,
       inningsRuns: seq, inningsWickets: 0, legalBalls: seq, createdAt: new Date('2026-12-24T12:00:00.000Z'),
     }))
-    const findMany = vi.fn().mockResolvedValue(rows)
-    const queue = { enqueueRecovered: vi.fn(() => true) }
+    const findMany = vi.fn(async (query) => {
+      if (query.select?.seq) return [{ seq: 20 }]
+      return allRows.filter((row) => row.seq > query.where.seq.gt && row.seq <= query.where.seq.lte).slice(0, query.take)
+    })
+    const queue = { enqueueRecovered: vi.fn(() => true), flush: vi.fn().mockResolvedValue(undefined), getStats: () => ({ capacity: 2 }) }
     const persistence = createCommentaryPersistence({
       prismaProvider: () => ({ ball: { findMany } }), queue, env: { AI_COMMENTARY_RECOVERY_LIMIT: '3' },
     })
 
-    await expect(persistence.start('demo')).resolves.toBe(3)
+    await expect(persistence.start('demo')).resolves.toBe(0)
+    await persistence.recoverPending('demo')
 
-    expect(findMany.mock.calls[0][0]).toMatchObject({ where: { matchId: 'demo', commentarySource: null }, orderBy: { seq: 'desc' }, take: 3 })
-    expect(queue.enqueueRecovered.mock.calls.map(([event]) => event.seq)).toEqual([16, 17, 18])
+    expect(findMany.mock.calls[0][0]).toMatchObject({ where: { matchId: 'demo' }, orderBy: { seq: 'desc' }, take: 1 })
+    expect(queue.enqueueRecovered.mock.calls.map(([event]) => event.seq)).toEqual([16, 17, 18, 19, 20])
+    expect(queue.flush).toHaveBeenCalledTimes(3)
+    await persistence.stop()
+  })
+
+  it('keeps restart recovery off the simulator startup path while the database query is pending', async () => {
+    let resolveHead
+    const findMany = vi.fn(() => new Promise((resolve) => { resolveHead = resolve }))
+    const persistence = createCommentaryPersistence({
+      prismaProvider: () => ({ ball: { findMany } }),
+      queue: { enqueueRecovered: vi.fn(), flush: vi.fn(), getStats: () => ({ capacity: 2 }) },
+    })
+
+    await expect(persistence.start('demo')).resolves.toBe(0)
+    expect(findMany).toHaveBeenCalledOnce()
+    resolveHead([])
+    await persistence.recoverPending('demo')
     await persistence.stop()
   })
 

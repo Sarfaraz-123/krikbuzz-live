@@ -10,6 +10,7 @@ import { formatPredictionHistory, predictionBucketName, readLeaderboardRows } fr
 import { publishMatchEvent } from '../services/ballBus.js'
 import { createChatRateLimiter } from '../services/chatRateLimit.js'
 import { createChatModerator } from '../services/chatModeration.js'
+import { createAskMatchService, createAskRateLimiter, MAX_QUESTION_LENGTH } from '../services/askMatch.js'
 
 const teamSelection = { id: true, name: true, code: true }
 const predictionSchema = z.object({
@@ -19,6 +20,7 @@ const predictionSchema = z.object({
 }).strict()
 const chatMessageSchema = z.object({ text: z.string().trim().min(1).max(500) }).strict()
 const moderationSchema = z.object({ action: z.enum(['approve', 'reject']) }).strict()
+const askQuestionSchema = z.object({ question: z.string().trim().min(3).max(MAX_QUESTION_LENGTH) }).strict()
 
 function parseChatPage(query) {
   const parsed = z.object({
@@ -130,6 +132,7 @@ function formatMatch(match, includeInnings = false) {
       .sort((a, b) => a.number - b.number)
       .map((innings) => formatInningsScore(innings, match))
     response.recentCycleSummaries = match.recentCycleSummaries ?? []
+    response.inningsSummaries = match.inningsSummaries ?? []
     const completion = response.innings.find((innings) => innings.number === 2 && innings.status === 'completed' && innings.completedAt)
     response.nextCycleAt = completion
       ? new Date(new Date(completion.completedAt).getTime() + readMatchInterval()).toISOString()
@@ -208,6 +211,8 @@ export function createMatchRouter({
   matchEventPublisher = publishMatchEvent,
   chatRateLimiter = createChatRateLimiter(),
   chatModerator = createChatModerator(),
+  matchAsker = createAskMatchService({ prismaProvider }),
+  askRateLimiter = createAskRateLimiter(),
 }) {
   const router = Router()
 
@@ -241,6 +246,21 @@ export function createMatchRouter({
       })),
     }))
     return res.json({ matches: shapedMatches.map((match) => formatMatch(match)) })
+  }))
+
+  router.post('/:id/ask', asyncHandler(async (req, res) => {
+    const parsed = askQuestionSchema.safeParse(req.body)
+    if (!parsed.success) throw new HttpError(400, `Question must contain 3 to ${MAX_QUESTION_LENGTH} characters`)
+    const limit = askRateLimiter.consume(req.ip)
+    if (!limit.allowed) {
+      const retryAfterSeconds = Math.max(1, Math.ceil(limit.retryAfterMs / 1_000))
+      res.setHeader('Retry-After', String(retryAfterSeconds))
+      throw new HttpError(429, 'Ask the Match is temporarily rate limited. Please try again shortly.', { retryAfterSeconds })
+    }
+
+    const result = await matchAsker(req.params.id, parsed.data.question, { requestId: req.diagnosticRequestId })
+    if (result.status === 404) throw new HttpError(404, 'Match not found')
+    return res.status(result.status).json({ answer: result.answer })
   }))
 
   router.get('/:id/scorecard', asyncHandler(async (req, res) => {
@@ -597,6 +617,13 @@ export function createMatchRouter({
         JOIN "Team" AS batting ON batting."id" = i."battingTeamId"
         ORDER BY i."cycle" DESC, i."number" DESC
         LIMIT 42
+      ), recent_innings_summaries AS (
+        SELECT s."matchId", s."cycle", s."inningsNumber", s."highlights", s."source",
+               s."fallbackReason", s."generatedAt"
+        FROM target_match AS m
+        JOIN "InningsSummary" AS s ON s."matchId" = m."id"
+        ORDER BY s."cycle" DESC, s."inningsNumber" DESC
+        LIMIT 40
       )
       SELECT m."id", m."teamAId", m."teamBId", m."currentCycle", m."lastSeq", m."status", m."createdAt", m."updatedAt",
              jsonb_build_object('id', a."id", 'name', a."name", 'code', a."code") AS "teamA",
@@ -610,7 +637,15 @@ export function createMatchRouter({
                  'target', i."target", 'result', i."result", 'completedAt', i."completedAt"
                ) ORDER BY i."cycle" DESC, i."number" DESC)
                FROM recent_innings AS i
-             ), '[]'::jsonb) AS "innings"
+             ), '[]'::jsonb) AS "innings",
+             COALESCE((
+               SELECT jsonb_agg(jsonb_build_object(
+                 'matchId', s."matchId", 'cycle', s."cycle", 'innings', s."inningsNumber",
+                 'highlights', s."highlights", 'source', s."source"::text,
+                 'fallbackReason', s."fallbackReason", 'generatedAt', s."generatedAt"
+               ) ORDER BY s."cycle" DESC, s."inningsNumber" DESC)
+               FROM recent_innings_summaries AS s
+             ), '[]'::jsonb) AS "inningsSummaries"
       FROM target_match AS m
       JOIN "Team" AS a ON a."id" = m."teamAId"
       JOIN "Team" AS b ON b."id" = m."teamBId"
@@ -622,6 +657,10 @@ export function createMatchRouter({
       innings: rows[0].innings.map((innings) => ({
         ...innings,
         completedAt: innings.completedAt ? new Date(innings.completedAt) : null,
+      })),
+      inningsSummaries: (rows[0].inningsSummaries ?? []).map((summary) => ({
+        ...summary,
+        generatedAt: summary.generatedAt instanceof Date ? summary.generatedAt.toISOString() : new Date(summary.generatedAt).toISOString(),
       })),
     }
     const currentInnings = result.innings.filter((item) => item.cycle === result.currentCycle)

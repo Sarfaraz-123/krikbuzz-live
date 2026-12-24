@@ -238,6 +238,8 @@ describe('non-blocking delivery commentary', () => {
     await queue.flush()
 
     expect(events.map(({ seq }) => seq).sort((a, b) => a - b)).toEqual([7, 10])
+    expect(events.find(({ seq }) => seq === 7)).toMatchObject({ source: 'fallback', fallbackReason: 'restart_recovery' })
+    expect(ai.generateText).toHaveBeenCalledTimes(1)
     expect(queue.getStats().duplicate).toBe(1)
   })
 

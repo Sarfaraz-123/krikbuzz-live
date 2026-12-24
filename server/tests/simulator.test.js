@@ -352,6 +352,7 @@ describe('simulator delivery publication', () => {
     }
     getPrismaClient.mockReturnValue(prisma)
     const events = []
+    const summaries = []
     let resolveFirstEvent
     const firstEvent = new Promise((resolve) => { resolveFirstEvent = resolve })
     const unsubscribe = subscribeToBalls((event) => {
@@ -370,12 +371,15 @@ describe('simulator delivery publication', () => {
       matchIntervalMs: 2_000,
       deliveryIntervalMs: 1_000,
       clock: () => Date.now(),
+      enqueueSummary: (job) => summaries.push({ job, publishedBallCount: events.length }),
       deliveryPicker: () => ({ batRuns: 1, extras: 0, isLegal: true, isWicket: false }),
     })).resolves.toBe(true)
     await firstEvent
     await firstLeaderboard
+    await vi.runAllTicks()
 
     expect(events[0]).toMatchObject({ seq: 10, cycle: 1, innings: 2, totalRuns: 10 })
+    expect(summaries).toEqual([{ job: { matchId: 'demo', cycle: 1, innings: 2 }, publishedBallCount: 1 }])
     expect(match).toMatchObject({ status: 'completed', currentCycle: 1, lastSeq: 10 })
     expect(inningsUpdates.at(-1)).toMatchObject({ status: 'completed', result: 'Australia won by 10 wickets' })
     expect(tx.ball.aggregate).toHaveBeenCalledWith({

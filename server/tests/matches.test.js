@@ -102,6 +102,20 @@ describe('match read APIs', () => {
     expect(transaction).not.toHaveBeenCalled()
   })
 
+  it('returns recent persisted innings summaries without changing the match detail contract fields', async () => {
+    const summary = {
+      matchId: 'demo', cycle: 1, innings: 1,
+      highlights: ['India finished on 168/8.', 'Asha Batter led with 50 runs.', 'Ravi Bowler took 3 wickets.'],
+      source: 'ai', fallbackReason: null, generatedAt: '2026-12-24T12:00:00.000Z',
+    }
+    const query = vi.fn().mockResolvedValue([{ ...matchFixture(), innings: [inningsFixture()], inningsSummaries: [summary] }])
+    const { app } = makeApp({ $queryRaw: query })
+    const response = await request(app).get('/api/matches/demo')
+
+    expect(response.status).toBe(200)
+    expect(response.body.inningsSummaries).toEqual([summary])
+  })
+
   it('returns authoritative prior-cycle results and the current cycle deadline', async () => {
     const priorFirst = inningsFixture({
       id: 11, cycle: 1, number: 1, battingTeamId: 1, battingTeam: team(1, 'India', 'IND'),

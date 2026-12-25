@@ -4,7 +4,9 @@ import { publishBall, publishMatchEvent } from '../services/ballBus.js'
 import { serializeBallEvent } from '../services/ballEvent.js'
 import { enqueueDeliveryCommentary } from '../services/commentaryQueue.js'
 import { enqueueInningsSummary } from '../services/inningsSummary.js'
-import { settleOverPredictions } from '../services/predictions.js'
+import { scoringStarted, scoringFinished } from '../services/recoveryPriority.js'
+import { writeDelivery } from './writeDelivery.js'
+import { readLeaderboardRows } from '../services/predictions.js'
 import { createRequestId, logDiagnostic, measureDatabaseOperation, monotonicNow, monotonicNs, runMeasuredTransaction } from '../diagnostics.js'
 import { applyDelivery } from './scoring.js'
 import { createInningsState } from './state.js'
@@ -12,11 +14,11 @@ import { createInningsState } from './state.js'
 const DEFAULT_DELIVERY_INTERVAL_MS = 2_000
 const MIN_DELIVERY_INTERVAL_MS = 500
 const MAX_DELIVERY_INTERVAL_MS = 3_000
-const DEFAULT_MATCH_INTERVAL_MS = 500
+const DEFAULT_MATCH_INTERVAL_MS = 10_000
 const MIN_MATCH_INTERVAL_MS = 500
-const MAX_MATCH_INTERVAL_MS = 3_000
+const MAX_MATCH_INTERVAL_MS = 10_000
 const MIN_RETRY_DELAY_MS = 1_000
-const MAX_RETRY_DELAY_MS = 30_000
+const MAX_RETRY_DELAY_MS = 2_000
 const runners = new Map()
 
 export function publishCommittedBall(event, enqueueCommentary = enqueueDeliveryCommentary, broadcast = publishBall) {
@@ -31,6 +33,7 @@ export function publishCommittedBall(event, enqueueCommentary = enqueueDeliveryC
 }
 
 function scheduleRetry(runner, matchId, operation, error) {
+  runner.retryStartedAt = monotonicNow()
   runner.retryAttempt += 1
   const retryDelayMs = Math.min(MAX_RETRY_DELAY_MS, MIN_RETRY_DELAY_MS * (2 ** (runner.retryAttempt - 1)))
   logDiagnostic({
@@ -134,16 +137,21 @@ async function beginInnings(tx, { match, cycle, inningsNumber, battingTeamId, bo
 
 async function lockAndReadMatch(tx, matchId, operationId, operation) {
   const rows = await measureDatabaseOperation(() => tx.$queryRaw`
-    SELECT m."id", m."teamAId", m."teamBId", m."currentCycle", m."lastSeq", m."status",
-           m."simulatorState", a."name" AS "teamAName", b."name" AS "teamBName"
-    FROM "Match" AS m
-    JOIN "Team" AS a ON a."id" = m."teamAId"
-    JOIN "Team" AS b ON b."id" = m."teamBId"
-    WHERE m."id" = ${matchId}
-    FOR UPDATE OF m
+    WITH locked AS MATERIALIZED (
+      SELECT m."id", m."teamAId", m."teamBId", m."currentCycle", m."lastSeq", m."status",
+             m."simulatorState", a."name" AS "teamAName", b."name" AS "teamBName"
+      FROM "Match" AS m
+      JOIN "Team" AS a ON a."id" = m."teamAId"
+      JOIN "Team" AS b ON b."id" = m."teamBId"
+      WHERE m."id" = ${matchId}
+      FOR UPDATE OF m
+    )
+    SELECT locked.*, (EXTRACT(EPOCH FROM clock_timestamp() - statement_timestamp()) * 1000)::float8 AS "serverMs"
+    FROM locked
   `, { operation, operationId, step: 'match_lock_and_read', matchId })
   const row = rows[0]
   if (!row) return null
+  logDiagnostic({ event: 'simulator.lock', operation, operationId, matchId, serverMs: row.serverMs })
   return {
     id: row.id,
     teamAId: row.teamAId,
@@ -170,123 +178,121 @@ export function calculateMatchResult(state, score, match) {
   return `${bowlingTeam.name} won by ${plural(state.target - 1 - score.runs, 'run')}`
 }
 
-async function persistNextDelivery(matchId, deliveryPicker, playerNames, playersByTeam) {
+async function reconcileDelivery(tx, match, pending, operationId) {
+  const { matchId, seq } = pending.ball
+  const stored = await measureDatabaseOperation(() => tx.ball.findUnique({
+    where: { matchId_seq: { matchId, seq } },
+  }), { operation: 'simulator.delivery', operationId, step: 'reconcile_commit', matchId })
+  const expected = { ...pending.ball, inningsId: pending.state.inningsId, strikerId: pending.state.strikerId,
+    nonStrikerId: pending.state.nonStrikerId, bowlerId: pending.state.bowlerId }
+  if (!stored || (pending.saved && pending.saved.id !== stored.id) ||
+      Object.entries(expected).some(([key, value]) => stored[key] !== value) ||
+      match.currentCycle !== pending.state.cycle) {
+    throw new Error('Uncertain delivery disagrees with persisted history')
+  }
+  // A lost single-statement response may also have settled an over. Refresh
+  // the authoritative standings after publishing the recovered delivery.
+  return { ...pending, saved: { ...stored, settled: pending.saved?.settled ?? pending.settle }, reconciled: true }
+}
+
+function planDelivery(match, deliveryPicker, runner, operationId) {
+  const { simulatorState: state, id: matchId } = match
+  if (!state?.inningsId || state.cycle !== match.currentCycle) throw new Error('Invalid saved simulator state')
+  const generatedAtNs = monotonicNs()
+  const delivery = deliveryPicker()
+  const score = applyDelivery(state, delivery)
+  const seq = match.lastSeq + 1
+  logDiagnostic({
+    event: 'simulator.delivery_generated', matchId, seq,
+    cycle: state.cycle, innings: state.inningsNumber, generatedAtNs,
+  })
+  const ball = {
+    matchId, seq, cycle: state.cycle,
+    overNumber: score.overNumber, ballNumber: score.ballNumber,
+    batRuns: delivery.batRuns, extras: delivery.extras, extraType: delivery.extraType ?? null,
+    isLegal: delivery.isLegal, isWicket: delivery.isWicket,
+    inningsRuns: score.runs, inningsWickets: score.wickets, legalBalls: score.legalBalls,
+  }
+  const matchCompleted = score.inningsComplete && state.inningsNumber === 2
+  const result = matchCompleted ? calculateMatchResult(state, score, match)
+    : score.inningsComplete ? 'Innings completed' : null
+  const nextState = score.inningsComplete && !matchCompleted
+    ? createInningsState({
+        cycle: state.cycle, inningsNumber: 2, inningsId: null,
+        battingTeamId: state.bowlingTeamId, bowlingTeamId: state.battingTeamId,
+        target: score.runs + 1, battingPlayers: runner.playersByTeam.get(state.bowlingTeamId),
+        bowlingPlayers: runner.playersByTeam.get(state.battingTeamId),
+      })
+    : {
+        ...state, ...nextBattingState(state, delivery, score),
+        runs: score.runs, wickets: score.wickets, legalBalls: score.legalBalls,
+      }
+  return { matchId, operationId, match, state, ball, nextState, result, matchCompleted,
+    settle: score.overComplete || score.inningsComplete, generatedAtNs }
+}
+
+async function persistNextDelivery(matchId, deliveryPicker, runner) {
   const prisma = getPrismaClient()
   const operationId = createRequestId()
-  return runMeasuredTransaction(prisma, async (tx) => {
+  const proposal = runner.cachedMatch && !runner.pendingCommit
+    ? planDelivery(runner.cachedMatch, deliveryPicker, runner, operationId) : null
+
+  async function save(tx, plan, atomic) {
+    // Keep the exact attempted delivery across both ambiguous autocommit
+    // responses and errors after an interactive transaction callback returns.
+    runner.pendingCommit = plan
+    plan.saved = await writeDelivery(tx, { ...plan, atomic })
+    logDiagnostic({ event: 'simulator.write', matchId, seq: plan.ball.seq, operationId, serverMs: plan.saved.serverMs })
+    if (atomic) logDiagnostic({ event: 'simulator.lock', operation: 'simulator.delivery', operationId, matchId, serverMs: plan.saved.lockMs })
+    return plan
+  }
+
+  async function lockedDelivery(tx) {
     const match = await lockAndReadMatch(tx, matchId, operationId, 'simulator.delivery')
     if (!match) throw new Error(`Match ${matchId} does not exist; seed the demo match first`)
-    if (match.status === 'completed') return { event: null, matchCompleted: true }
-    const state = match.simulatorState
-    if (!state || !state.inningsId) throw new Error(`Match ${matchId} has no saved simulator state`)
+    // FOR UPDATE waits for any previous transaction. A new READ COMMITTED
+    // statement can now see the row even if that transaction just committed.
+    const pending = runner.pendingCommit
+    if (pending && match.lastSeq === pending.ball.seq) return reconcileDelivery(tx, match, pending, operationId)
+    if (match.lastSeq !== runner.expectedSeq) throw new Error('Simulator head changed outside this runner')
+    runner.pendingCommit = null
+    if (match.status === 'completed') return null
+    return save(tx, proposal ?? planDelivery(match, deliveryPicker, runner, operationId), false)
+  }
 
-    const delivery = deliveryPicker()
-    const score = applyDelivery(state, delivery)
-    const nextPlayers = nextBattingState(state, delivery, score)
-    const seq = match.lastSeq + 1
-    const generatedAtNs = monotonicNs()
-    logDiagnostic({
-      event: 'simulator.delivery_generated', matchId, seq,
-      cycle: state.cycle, innings: state.inningsNumber, generatedAtNs,
+  // Once an over has begun its predictions are already closed to new entries.
+  // Ending an innings also voids future overs: take a fresh snapshot after
+  // locking to include a prediction submitted concurrently for the next over.
+  const plan = proposal && proposal.result === null
+    ? await save(prisma, proposal, true)
+    : await runMeasuredTransaction(prisma, lockedDelivery, { operation: 'simulator.delivery', operationId, matchId })
+  runner.pendingCommit = null
+  if (!plan) return { event: null, matchCompleted: true }
+  const { ball, saved, state, nextState, matchCompleted, generatedAtNs, reconciled } = plan
+  runner.expectedSeq = ball.seq
+  // Reload at innings boundaries, where PostgreSQL allocates a new innings id.
+  runner.cachedMatch = plan.result !== null ? null : { ...plan.match, lastSeq: ball.seq, simulatorState: nextState }
+  const player = (id) => ({ id, name: runner.playerNames.get(id) })
+  return {
+    event: serializeBallEvent({
+      ...ball, createdAt: saved.createdAt, striker: player(state.strikerId),
+      nonStriker: player(state.nonStrikerId), bowler: player(state.bowlerId),
+    }, state.inningsNumber),
+    matchCompleted, inningsCompleted: plan.result !== null, settled: saved.settled,
+    seq: ball.seq, cycle: state.cycle, innings: state.inningsNumber, generatedAtNs, reconciled,
+  }
+}
+
+function refreshLeaderboard(matchId, result, runner) {
+  // Serialize snapshots so a delayed older read cannot overwrite a newer one.
+  runner.leaderboard = runner.leaderboard.then(async () => {
+    const snapshot = await measureDatabaseOperation(() => readLeaderboardRows(getPrismaClient(), matchId),
+      { operation: 'simulator.leaderboard', step: 'post_commit', matchId })
+    if (snapshot) publishMatchEvent({
+      type: 'leaderboard_update', ...snapshot, cycle: result.cycle,
+      innings: result.innings, over: result.event.over, lastSeq: result.seq,
     })
-    const ball = await measureDatabaseOperation(() => tx.ball.create({
-      data: {
-        matchId,
-        seq,
-        cycle: state.cycle,
-        inningsId: state.inningsId,
-        overNumber: score.overNumber,
-        ballNumber: score.ballNumber,
-        strikerId: state.strikerId,
-        nonStrikerId: state.nonStrikerId,
-        bowlerId: state.bowlerId,
-        batRuns: delivery.batRuns,
-        extras: delivery.extras,
-        extraType: delivery.extraType,
-        isLegal: delivery.isLegal,
-        isWicket: delivery.isWicket,
-        inningsRuns: score.runs,
-        inningsWickets: score.wickets,
-        legalBalls: score.legalBalls,
-      },
-    }), { operation: 'simulator.delivery', operationId, step: 'delivery_insert', matchId })
-
-    await measureDatabaseOperation(() => tx.innings.update({
-      where: { id: state.inningsId },
-      data: { runs: score.runs, wickets: score.wickets, legalBalls: score.legalBalls },
-    }), { operation: 'simulator.delivery', operationId, step: 'innings_score_update', matchId })
-
-    let nextState = {
-      ...state,
-      ...nextPlayers,
-      runs: score.runs,
-      wickets: score.wickets,
-      legalBalls: score.legalBalls,
-    }
-    let currentCycle = state.cycle
-    let matchCompleted = false
-    let matchStatus = 'live'
-
-    if (score.inningsComplete) {
-      const completedAt = new Date()
-      const result = state.inningsNumber === 2 ? calculateMatchResult(state, score, match) : 'Innings completed'
-      await measureDatabaseOperation(() => tx.innings.update({
-        where: { id: state.inningsId },
-        data: { status: 'completed', result, completedAt },
-      }), { operation: 'simulator.delivery', operationId, step: 'innings_complete_update', matchId })
-
-      if (state.inningsNumber === 1) {
-        nextState = await beginInnings(tx, {
-          match,
-          cycle: state.cycle,
-          inningsNumber: 2,
-          battingTeamId: state.bowlingTeamId,
-          bowlingTeamId: state.battingTeamId,
-          target: score.runs + 1,
-          operationId,
-          operation: 'simulator.delivery',
-          playersByTeam,
-        })
-      } else {
-        matchCompleted = true
-        matchStatus = 'completed'
-      }
-    }
-
-    let leaderboardEvent = null
-    if (score.overComplete || score.inningsComplete) {
-      const settlement = await measureDatabaseOperation(() => settleOverPredictions(tx, {
-        matchId,
-        inningsId: state.inningsId,
-        cycle: state.cycle,
-        innings: state.inningsNumber,
-        overNumber: score.overNumber,
-        inningsComplete: score.inningsComplete,
-      }), { operation: 'simulator.delivery', operationId, step: 'prediction_settlement', matchId })
-      leaderboardEvent = settlement.leaderboard
-    }
-
-    await measureDatabaseOperation(() => tx.match.update({
-      where: { id: matchId },
-      data: { lastSeq: seq, currentCycle, simulatorState: nextState, status: matchStatus },
-    }), { operation: 'simulator.delivery', operationId, step: 'match_sequence_state_update', matchId })
-
-    return {
-      event: serializeBallEvent({
-        ...ball,
-        striker: { id: state.strikerId, name: playerNames.get(state.strikerId) },
-        nonStriker: { id: state.nonStrikerId, name: playerNames.get(state.nonStrikerId) },
-        bowler: { id: state.bowlerId, name: playerNames.get(state.bowlerId) },
-      }, state.inningsNumber),
-      matchCompleted,
-      inningsCompleted: score.inningsComplete,
-      leaderboardEvent,
-      seq,
-      cycle: state.cycle,
-      innings: state.inningsNumber,
-      generatedAtNs,
-    }
-  }, { operation: 'simulator.delivery', operationId, matchId })
+  }).catch((error) => logSafeError('Leaderboard refresh failed', error))
 }
 
 async function persistNextCycle(matchId, playersByTeam) {
@@ -339,6 +345,8 @@ export async function startSimulator(matchId = 'demo', options = {}) {
     lastCommittedMeta: undefined,
     failureSinceLastCommit: false,
     retryAttempt: 0,
+    leaderboard: Promise.resolve(),
+    enqueueCommentary: options.enqueueCommentary ?? enqueueDeliveryCommentary,
     enqueueSummary: options.enqueueSummary ?? enqueueInningsSummary,
   }
   runners.set(matchId, runner)
@@ -367,14 +375,15 @@ export async function startSimulator(matchId = 'demo', options = {}) {
       durationMs: Number((clock() - queryStartedAt).toFixed(2)), success: true,
     })
     if (!initialMatch?.simulatorState) throw new Error(`Match ${matchId} has no simulator state; run the seed first`)
-  runner.playerNames = new Map([
-    ...initialMatch.teamA.players.map((player) => [player.id, player.name]),
-    ...initialMatch.teamB.players.map((player) => [player.id, player.name]),
-  ])
-  runner.playersByTeam = new Map([
-    [initialMatch.teamAId, initialMatch.teamA.players],
-    [initialMatch.teamBId, initialMatch.teamB.players],
-  ])
+    runner.expectedSeq = initialMatch.lastSeq
+    runner.playerNames = new Map([
+      ...initialMatch.teamA.players.map((player) => [player.id, player.name]),
+      ...initialMatch.teamB.players.map((player) => [player.id, player.name]),
+    ])
+    runner.playersByTeam = new Map([
+      [initialMatch.teamAId, initialMatch.teamA.players],
+      [initialMatch.teamBId, initialMatch.teamB.players],
+    ])
   } catch (error) {
     runners.delete(matchId)
     throw error
@@ -384,6 +393,12 @@ export async function startSimulator(matchId = 'demo', options = {}) {
   if (runner.stopped) {
     runners.delete(matchId)
     return false
+  }
+
+  function recordRetry() {
+    if (runner.retryStartedAt == null) return
+    logDiagnostic({ event: 'simulator.retry_started', matchId, retryElapsedMs: monotonicNow() - runner.retryStartedAt })
+    runner.retryStartedAt = null
   }
 
   let tick
@@ -404,7 +419,9 @@ export async function startSimulator(matchId = 'demo', options = {}) {
 
   beginNextCycle = async () => {
     if (runner.stopped || runner.busy) return
+    recordRetry()
     runner.busy = true
+    scoringStarted(matchId)
     const operationStartedAt = clock()
     const completedAt = runner.lastCompletionAt
     let retryDelayMs = null
@@ -428,6 +445,7 @@ export async function startSimulator(matchId = 'demo', options = {}) {
       retryDelayMs = scheduleRetry(runner, matchId, 'simulator.cycle_init', error)
       logSafeError(`Simulator ${matchId} cycle start failed`, error)
     } finally {
+      scoringFinished(matchId, retryDelayMs !== null)
       runner.busy = false
       runner.inFlight = null
       if (!runner.stopped) {
@@ -440,13 +458,15 @@ export async function startSimulator(matchId = 'demo', options = {}) {
   tick = async () => {
     if (runner.stopped || runner.busy) return
     const startedAt = clock()
+    recordRetry()
     runner.busy = true
+    scoringStarted(matchId)
     let result
     let succeeded = false
     let failureCode = null
     let retryDelayMs = null
     try {
-      result = await persistNextDelivery(matchId, deliveryPicker, runner.playerNames, runner.playersByTeam)
+      result = await persistNextDelivery(matchId, deliveryPicker, runner)
       succeeded = true
       runner.retryAttempt = 0
       if (result.event) {
@@ -473,7 +493,7 @@ export async function startSimulator(matchId = 'demo', options = {}) {
             failureSinceLastCommit: runner.failureSinceLastCommit,
           }
           logDiagnostic(diagnostic)
-          if (gapMs > 3_000) {
+          if (gapMs > 3_000 + (gapPhase === 'cycle_transition' ? matchIntervalMs : 0)) {
             console.warn(`Simulator ${matchId} persisted-delivery gap was ${Math.round(gapMs)}ms phase=${gapPhase} cycle=${result.cycle} innings=${result.innings} afterTransactionFailure=${runner.failureSinceLastCommit}`)
           }
         }
@@ -485,12 +505,12 @@ export async function startSimulator(matchId = 'demo', options = {}) {
           event: 'simulator.commit_acknowledged', matchId, seq: result.seq,
           cycle: result.cycle, innings: result.innings,
           generatedAtNs: result.generatedAtNs,
-          commitAcknowledgedAtNs,
+          commitAcknowledgedAtNs, reconciled: result.reconciled === true,
           transactionDurationMs: Number((committedAt - startedAt).toFixed(2)),
         })
         const publishStartedAt = clock()
         const publishedAtNs = monotonicNs()
-        publishCommittedBall(result.event)
+        publishCommittedBall(result.event, runner.enqueueCommentary)
         if (result.inningsCompleted) {
           queueMicrotask(() => {
             try {
@@ -501,7 +521,7 @@ export async function startSimulator(matchId = 'demo', options = {}) {
             }
           })
         }
-        if (result.leaderboardEvent) publishMatchEvent({ ...result.leaderboardEvent, lastSeq: result.seq })
+        if (result.settled) refreshLeaderboard(matchId, result, runner)
         logDiagnostic({
           event: 'simulator.event_published', matchId, seq: result.seq,
           cycle: result.cycle, innings: result.innings, publishedAtNs,
@@ -534,6 +554,7 @@ export async function startSimulator(matchId = 'demo', options = {}) {
         durationMs: Number(elapsed.toFixed(2)),
         deliveryIntervalMs,
       })
+      scoringFinished(matchId, retryDelayMs !== null)
       runner.busy = false
       runner.inFlight = null
       if (!runner.stopped) {
@@ -576,6 +597,7 @@ export async function stopSimulator(matchId = 'demo') {
   clearTimeout(runner.timer)
   const inFlight = runner.inFlight
   if (inFlight) await inFlight
+  await runner.leaderboard
   if (runners.get(matchId) === runner) runners.delete(matchId)
   return true
 }

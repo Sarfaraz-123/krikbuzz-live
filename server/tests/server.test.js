@@ -73,6 +73,7 @@ describe('HTTP server lifecycle', () => {
 
     await expect(startServer({
       port,
+      host: '127.0.0.1',
       installSignalHandlers: false,
       prismaProvider: () => prisma,
       disconnect: async () => { calls.push('disconnect') },

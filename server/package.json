@@ -12,6 +12,7 @@
     "verify:rest-load": "node scripts/verify-rest-load.mjs",
     "verify:websocket-load": "node scripts/verify-websocket-load.mjs",
     "verify:delivery-cadence": "node scripts/verify-delivery-cadence.mjs",
+    "benchmark:live": "node scripts/benchmark-live.mjs",
     "verify:chat-db": "node scripts/verify-chat-db.mjs",
     "verify:chat-gemini": "node scripts/verify-chat-gemini.mjs",
     "verify:ai-providers": "node scripts/verify-ai-providers.mjs",

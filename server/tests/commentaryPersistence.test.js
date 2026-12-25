@@ -49,28 +49,61 @@ describe('commentary persistence', () => {
     expect(publish).toHaveBeenCalledOnce()
   })
 
-  it('recovers restart backlog in ascending bounded pages through a fixed high-water mark', async () => {
-    const allRows = [16, 17, 18, 19, 20].map((seq) => ({
-      matchId: 'demo', seq, cycle: 2, innings: { number: 1 }, overNumber: 3, ballNumber: seq - 14,
-      striker: { id: 1, name: 'Batter' }, nonStriker: { id: 2, name: 'Partner' }, bowler: { id: 3, name: 'Bowler' },
-      batRuns: 1, extras: 0, extraType: null, isLegal: true, isWicket: false,
-      inningsRuns: seq, inningsWickets: 0, legalBalls: seq, createdAt: new Date('2026-12-24T12:00:00.000Z'),
+  it('recovers only missing rows in ordered batches without overwriting a concurrent writer', async () => {
+    const results = [16, 17, 18, 19, 20, 21].map((seq) => ({
+      matchId: 'demo', seq, cycle: 2, innings: 1, over: 3, ball: seq - 15,
+      batsman: 'Batter', bowler: 'Bowler', batRuns: 1, extras: 0, extraType: null, isWicket: false,
+      totalRuns: seq, totalWickets: 0,
     }))
-    const findMany = vi.fn(async (query) => {
-      if (query.select?.seq) return [{ seq: 20 }]
-      return allRows.filter((row) => row.seq > query.where.seq.gt && row.seq <= query.where.seq.lte).slice(0, query.take)
-    })
-    const queue = { enqueueRecovered: vi.fn(() => true), flush: vi.fn().mockResolvedValue(undefined), getStats: () => ({ capacity: 2 }) }
+    const reads = []
+    const writes = []
+    const findMany = vi.fn(async () => [{ seq: 20 }])
+    const prisma = {
+      ball: { findMany },
+      $queryRaw: vi.fn(async (strings, ...values) => {
+        if (strings.join('').includes('UPDATE "Ball"')) {
+          const page = JSON.parse(values[0])
+          writes.push(page)
+          expect(strings.join('')).toContain('"commentarySource" IS NULL')
+          return page.filter((r) => r.seq !== 18).reverse()
+        }
+        const [matchId, cursor, highWater, limit] = values
+        reads.push({ matchId, cursor, highWater, limit })
+        return results.filter((row) => row.seq > cursor && row.seq <= highWater).slice(0, limit)
+      }),
+    }
+    const publish = vi.fn()
+    const recoverySlot = vi.fn(async () => true)
     const persistence = createCommentaryPersistence({
-      prismaProvider: () => ({ ball: { findMany } }), queue, env: { AI_COMMENTARY_RECOVERY_LIMIT: '3' },
+      prismaProvider: () => prisma, recoverySlot, publish, env: { AI_COMMENTARY_RECOVERY_LIMIT: '2' },
     })
-
     await expect(persistence.start('demo')).resolves.toBe(0)
-    await persistence.recoverPending('demo')
+    await expect(persistence.recoverPending('demo')).resolves.toBe(4)
+    expect(reads.map((read) => read.cursor)).toEqual([0, 17, 19])
+    expect(reads.every((read) => read.limit === 2 && read.highWater === 20)).toBe(true)
+    expect(writes.flat().map((item) => item.seq)).toEqual([16, 17, 18, 19, 20])
+    expect(recoverySlot).toHaveBeenCalledTimes(6)
+    expect(publish.mock.calls.map(([event]) => event.seq)).toEqual([16, 17, 19, 20])
+    expect(publish.mock.calls[0][0].commentary).toMatchObject({ source: 'fallback', fallbackReason: 'restart_recovery' })
+    await persistence.stop()
+  })
 
-    expect(findMany.mock.calls[0][0]).toMatchObject({ where: { matchId: 'demo' }, orderBy: { seq: 'desc' }, take: 1 })
-    expect(queue.enqueueRecovered.mock.calls.map(([event]) => event.seq)).toEqual([16, 17, 18, 19, 20])
-    expect(queue.flush).toHaveBeenCalledTimes(3)
+  it('leaves an interrupted page pending and retries a failed write from persisted state', async () => {
+    const row = { matchId: 'demo', seq: 7, cycle: 2, innings: 1, over: 1, ball: 1,
+      batsman: 'Batter', bowler: 'Bowler', batRuns: 1, extras: 0, totalRuns: 1, totalWickets: 0 }
+    const prisma = {
+      ball: { findMany: async () => [{ seq: 7 }] },
+      $queryRaw: vi.fn().mockResolvedValueOnce([row]).mockResolvedValueOnce([row])
+        .mockRejectedValueOnce(new Error('interrupted')).mockResolvedValueOnce([row]).mockResolvedValueOnce([{ seq: 7 }]),
+    }
+    const publish = vi.fn()
+    const recoverySlot = vi.fn().mockResolvedValueOnce(true).mockResolvedValueOnce(false).mockResolvedValue(true)
+    const persistence = createCommentaryPersistence({ prismaProvider: () => prisma, publish, recoverySlot })
+    await expect(persistence.recoverPending()).resolves.toBe(0)
+    await expect(persistence.recoverPending()).rejects.toThrow('interrupted')
+    expect(publish).not.toHaveBeenCalled()
+    await expect(persistence.recoverPending()).resolves.toBe(1)
+    expect(publish).toHaveBeenCalledOnce()
     await persistence.stop()
   })
 
@@ -79,7 +112,6 @@ describe('commentary persistence', () => {
     const findMany = vi.fn(() => new Promise((resolve) => { resolveHead = resolve }))
     const persistence = createCommentaryPersistence({
       prismaProvider: () => ({ ball: { findMany } }),
-      queue: { enqueueRecovered: vi.fn(), flush: vi.fn(), getStats: () => ({ capacity: 2 }) },
     })
 
     await expect(persistence.start('demo')).resolves.toBe(0)
@@ -97,7 +129,7 @@ describe('commentary persistence', () => {
     const firstWrite = new Promise((resolve) => { releaseFirst = resolve })
     const calls = []
     const persistence = createCommentaryPersistence({
-      prismaProvider: () => ({ ball: { updateMany: async ({ where }) => {
+      prismaProvider: () => ({ ball: { findMany: async () => [], updateMany: async ({ where }) => {
         active += 1
         maximumActive = Math.max(maximumActive, active)
         calls.push(where.seq)

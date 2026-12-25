@@ -4,11 +4,60 @@ import { PrismaClient } from '@prisma/client'
 import pg from 'pg'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { currentDatabaseContext, describeConnectionUrl, diagnosticsEnabled, logDiagnostic, safeErrorCategory, setPoolStatsProvider } from '../diagnostics.js'
+import { currentDatabaseContext, describeConnectionUrl, diagnosticsEnabled, logDiagnostic, monotonicNow, safeErrorCategory, setPoolStatsProvider } from '../diagnostics.js'
 import { logSafeError } from '../logging.js'
 
 let prisma
 let pool
+
+function poolStats() {
+  return { total: pool.totalCount, idle: pool.idleCount, waiting: pool.waitingCount }
+}
+
+// PrismaPg obtains an interactive transaction connection before issuing BEGIN.
+// Time the checkout separately, including a new TLS handshake on a cold pool.
+class MeasuredPool extends pg.Pool {
+  connect(callback) {
+    const context = currentDatabaseContext()
+    if (!context || !diagnosticsEnabled()) return super.connect(callback)
+    const start = monotonicNow()
+    const poolAtStart = poolStats()
+    const record = () => {
+      logDiagnostic({
+        event: 'db.checkout', ...context, poolAtStart, poolAtEnd: poolStats(),
+        durationMs: monotonicNow() - start,
+      })
+    }
+    if (!callback) return super.connect().finally(record)
+    return super.connect((...args) => {
+      record()
+      callback(...args)
+    })
+  }
+}
+
+// Benchmark only. The probe uses an independent, warm connection so a pool
+// wait or TLS handshake cannot be mistaken for a warm database round trip.
+export async function openDatabaseProbe() {
+  getPrismaClient()
+  const client = new pg.Client(pool.options)
+  client.on('error', (error) => logSafeError('Database probe failed', error))
+  await client.connect()
+  return {
+    async sample() {
+      const start = monotonicNow()
+      await client.query('SELECT 1')
+      const durationMs = monotonicNow() - start
+      const { rows } = await client.query(`
+        SELECT count(*) FILTER (WHERE wait_event_type = 'Lock')::int AS blocked
+        FROM pg_stat_activity
+        WHERE datname = current_database() AND usename = current_user
+          AND pid <> pg_backend_pid() AND state = 'active'`)
+      return { durationMs, blocked: rows[0].blocked, poolAtEnd: poolStats() }
+    },
+    close: () => client.end(),
+  }
+}
 
 export function getPrismaClient() {
   if (prisma) return prisma
@@ -39,7 +88,11 @@ export function getPrismaClient() {
   runtimeUrl.searchParams.delete('sslmode')
   runtimeUrl.searchParams.delete('sslrootcert')
 
-  pool = new pg.Pool({
+  pool = new MeasuredPool({
+    // Retain warm sessions for scoring and a concurrent worker across the
+    // ten-second pause. The pool still opens connections only on demand.
+    min: 2,
+    keepAlive: true,
     connectionString: runtimeUrl.toString(),
     ssl: { ca, rejectUnauthorized: true },
   })
@@ -52,7 +105,7 @@ export function getPrismaClient() {
       errorCategory: safeErrorCategory(error),
     })
   }
-  setPoolStatsProvider(() => ({ total: pool.totalCount, idle: pool.idleCount, waiting: pool.waitingCount }))
+  setPoolStatsProvider(poolStats)
   logDiagnostic({
     event: 'db.connection_config',
     adapter: 'PrismaPg',
@@ -60,7 +113,16 @@ export function getPrismaClient() {
     migration: describeConnectionUrl(process.env.DIRECT_URL || process.env.DATABASE_URL),
   })
 
-  const adapter = new PrismaPg(pool, { disposeExternalPool: true, onPoolError })
+  // In session mode the backend stays attached. Name only the two fixed
+  // delivery query shapes so pg can reuse them without sending the SQL again.
+  const session = describeConnectionUrl(connectionString).mode === 'session_pooler'
+  const adapter = new PrismaPg(pool, {
+    disposeExternalPool: true, onPoolError,
+    statementNameGenerator: session ? ({ sql }) => {
+      if (!sql.includes('WITH locked AS MATERIALIZED') || !sql.includes('INSERT INTO "Ball"')) return undefined
+      return sql.includes('UPDATE "Prediction"') ? 'delivery_settlement' : 'delivery'
+    } : undefined,
+  })
   prisma = new PrismaClient({
     adapter,
     ...(diagnosticsEnabled() ? { log: [{ emit: 'event', level: 'query' }] } : {}),

@@ -6,6 +6,37 @@ vi.mock('../src/db/client.js', () => ({ getPrismaClient }))
 const { readDeliveryInterval, readMatchInterval, startSimulator, stopSimulator } = await import('../src/simulator/runner.js')
 const { subscribeToBalls, subscribeToMatchEvents } = await import('../src/services/ballBus.js')
 
+// Model the two SQL results while leaving the transaction boundary under the
+// test's control. Keep a copy of every write so rollback can be simulated.
+function deliveryTx(match) {
+  const writes = []
+  const tx = {
+    writes,
+    ball: { findUnique: vi.fn() },
+    match: { update: vi.fn(async ({ data }) => Object.assign(match, data)) },
+    innings: { create: vi.fn(async ({ data }) => ({ id: 30, ...data })) },
+    $queryRaw: vi.fn(async (strings, ...values) => {
+      const sql = strings.join('?')
+      if (!sql.includes('INSERT INTO "Ball"') && sql.includes('FOR UPDATE OF m')) return [{
+        ...match, currentCycle: match.currentCycle ?? match.simulatorState.cycle,
+        teamAName: 'India', teamBName: 'Australia',
+      }]
+      if (!sql.includes('INSERT INTO "Ball"')) throw new Error('Unexpected statement')
+      const state = JSON.parse(values.findLast((value) => typeof value === 'string' && value.startsWith('{')))
+      const saved = {
+        id: 100 + writes.length, createdAt: new Date('2026-12-24T06:00:00.000Z'),
+        settled: values.some((value) => value?.sql?.includes('UPDATE "Prediction"')),
+      }
+      writes.push({ sql, values, state, saved })
+      match.lastSeq++
+      match.status = values.includes('completed') && state.inningsNumber === 2 ? 'completed' : 'live'
+      match.simulatorState = state
+      return [saved]
+    }),
+  }
+  return tx
+}
+
 afterEach(async () => {
   await stopSimulator('demo')
   vi.clearAllMocks()
@@ -13,13 +44,13 @@ afterEach(async () => {
 })
 
 describe('simulator delivery publication', () => {
-  it('uses the cadence-safe inter-match interval and validates configured limits', () => {
-    expect(readMatchInterval('')).toBe(500)
+  it('uses the ten-second inter-match interval and validates configured limits', () => {
+    expect(readMatchInterval('')).toBe(10_000)
     expect(readMatchInterval('500')).toBe(500)
     expect(readMatchInterval('1000')).toBe(1_000)
     expect(readMatchInterval('3000')).toBe(3_000)
-    expect(() => readMatchInterval('499')).toThrow('between 500 and 3000')
-    expect(() => readMatchInterval('3001')).toThrow('between 500 and 3000')
+    expect(() => readMatchInterval('499')).toThrow('between 500 and 10000')
+    expect(() => readMatchInterval('10001')).toThrow('between 500 and 10000')
   })
 
   it('defaults delivery scheduling to 2000ms and validates configured cadence', () => {
@@ -44,21 +75,14 @@ describe('simulator delivery publication', () => {
       teamB: { players: [{ id: 21, name: 'Bowler', battingOrder: 1, isBowler: true }] },
       simulatorState,
     }
-    const tx = {
-      $queryRaw: vi.fn().mockResolvedValue([{
-        id: 'demo', teamAId: 1, teamBId: 2, currentCycle: 1, lastSeq: 0, status: 'live',
-        simulatorState, teamAName: 'India', teamBName: 'Australia',
-      }]),
-      ball: { create: vi.fn().mockImplementation(async ({ data }) => ({
-        ...data, id: 1, createdAt: new Date('2026-12-24T06:00:00.000Z'),
-        striker: { id: data.strikerId, name: 'Batter' }, nonStriker: { id: data.nonStrikerId, name: 'Partner' }, bowler: { id: data.bowlerId, name: 'Bowler' },
-      })) },
-      innings: { update: vi.fn().mockResolvedValue(undefined) },
-      match: { update: vi.fn().mockResolvedValue(undefined) },
-    }
+    const tx = deliveryTx(match)
     const starts = []
     const prisma = {
       match: { findUnique: vi.fn().mockResolvedValue(match) },
+      $queryRaw: vi.fn((...args) => {
+        starts.push(Date.now())
+        return tx.$queryRaw(...args)
+      }),
       $transaction: vi.fn(async (callback) => {
         starts.push(Date.now())
         const result = await callback(tx)
@@ -77,7 +101,10 @@ describe('simulator delivery publication', () => {
     await vi.advanceTimersByTimeAsync(749)
     expect(prisma.$transaction).toHaveBeenCalledTimes(1)
     await vi.advanceTimersByTimeAsync(1)
-    expect(prisma.$transaction).toHaveBeenCalledTimes(2)
+    expect(prisma.$transaction).toHaveBeenCalledOnce()
+    expect(prisma.$queryRaw).toHaveBeenCalledOnce()
+    expect(tx.writes[1].sql).toContain('FOR UPDATE OF m')
+    expect(tx.writes[1].sql).toContain('m."simulatorState" = ?::jsonb')
     expect(starts[1] - starts[0]).toBe(1_000)
     await stopSimulator('demo')
   })
@@ -111,27 +138,7 @@ describe('simulator delivery publication', () => {
       lastSeq: 12,
       simulatorState,
     }
-    const tx = {
-      $queryRaw: vi.fn().mockImplementation(async () => [{
-        id: 'demo', teamAId: 1, teamBId: 2, currentCycle: 1, lastSeq: 12, status: 'live',
-        simulatorState, teamAName: 'India', teamBName: 'Australia',
-      }]),
-      match: {
-        findUnique: vi.fn().mockResolvedValue(match),
-        update: vi.fn().mockResolvedValue(undefined),
-      },
-      ball: {
-        create: vi.fn().mockImplementation(async ({ data }) => ({
-          ...data,
-          id: 99,
-          createdAt: new Date('2026-12-22T12:00:00.000Z'),
-          striker: { id: data.strikerId, name: 'Batter' },
-          nonStriker: { id: data.nonStrikerId, name: 'Partner' },
-          bowler: { id: data.bowlerId, name: 'Bowler' },
-        })),
-      },
-      innings: { update: vi.fn().mockResolvedValue(undefined) },
-    }
+    const tx = deliveryTx(match)
     const prisma = {
       match: { findUnique: vi.fn().mockResolvedValue(match) },
       $transaction: vi.fn(async (callback) => {
@@ -164,6 +171,9 @@ describe('simulator delivery publication', () => {
       bowler: { id: 21, name: 'Bowler' },
     })
     expect(prisma.$transaction).toHaveBeenCalledOnce()
+    expect(tx.$queryRaw).toHaveBeenCalledTimes(2)
+    expect(tx.writes[0].sql).toContain('UPDATE "Innings"')
+    expect(tx.writes[0].sql).toContain('UPDATE "Match"')
   })
 
   it('backs off transient transaction failures and resumes from the persisted sequence without overlap', async () => {
@@ -181,21 +191,7 @@ describe('simulator delivery publication', () => {
       teamB: { players: [{ id: 21, name: 'Bowler' }] },
       simulatorState,
     }
-    const tx = {
-      $queryRaw: vi.fn().mockResolvedValue([{
-        id: 'demo', teamAId: 1, teamBId: 2, currentCycle: 3, lastSeq: 40, status: 'live',
-        simulatorState, teamAName: 'India', teamBName: 'Australia',
-      }]),
-      ball: { create: vi.fn().mockImplementation(async ({ data }) => ({
-        ...data,
-        createdAt: new Date('2026-12-23T00:00:00.000Z'),
-        striker: { id: data.strikerId, name: 'Batter' },
-        nonStriker: { id: data.nonStrikerId, name: 'Partner' },
-        bowler: { id: data.bowlerId, name: 'Bowler' },
-      })) },
-      innings: { update: vi.fn().mockResolvedValue(undefined) },
-      match: { update: vi.fn().mockResolvedValue(undefined) },
-    }
+    const tx = deliveryTx(match)
     let transactionCalls = 0
     let activeTransactions = 0
     let maxActiveTransactions = 0
@@ -246,6 +242,114 @@ describe('simulator delivery publication', () => {
     expect(transactionCalls).toBe(3)
     expect(maxActiveTransactions).toBe(1)
     unsubscribe()
+  })
+
+  it.each(['committed', 'rolled back', 'read failed', 'conflict'])(
+    'reconciles an ambiguous commit before another write (%s)', async (outcome) => {
+      vi.useFakeTimers()
+      const state = {
+        cycle: 1, inningsNumber: 1, inningsId: 10, battingTeamId: 1, bowlingTeamId: 2,
+        runs: 0, wickets: 0, legalBalls: 0, strikerId: 11, nonStrikerId: 12, bowlerId: 21,
+        batterIds: [11, 12], bowlerIds: [21], nextBatterIndex: 2, bowlerIndex: 0,
+      }
+      const match = {
+        id: 'demo', status: 'live', currentCycle: 1, lastSeq: 7, teamAId: 1, teamBId: 2,
+        teamA: { players: [{ id: 11, name: 'A' }, { id: 12, name: 'B' }] },
+        teamB: { players: [{ id: 21, name: 'C' }] }, simulatorState: state,
+      }
+      const tx = deliveryTx(match)
+      const lostAck = Object.assign(new Error('Connection lost in COMMIT'), { code: 'P2028' })
+      tx.ball.findUnique.mockResolvedValue({
+        id: outcome === 'conflict' ? 111 : 100, inningsRuns: 1, inningsWickets: 0, legalBalls: 1,
+        matchId: 'demo', seq: 8, cycle: 1, inningsId: 10, overNumber: 1, ballNumber: 1,
+        strikerId: 11, nonStrikerId: 12, bowlerId: 21, batRuns: 1, extras: 0,
+        extraType: null, isLegal: true, isWicket: false, createdAt: new Date(),
+      })
+      if (outcome === 'read failed') tx.ball.findUnique.mockRejectedValueOnce(lostAck)
+      const transaction = vi.fn((work) => work(tx)).mockImplementationOnce(async (work) => {
+        await work(tx)
+        if (outcome === 'rolled back') Object.assign(match, { lastSeq: 7, simulatorState: state })
+        throw lostAck
+      })
+      getPrismaClient.mockReturnValue({ match: { findUnique: async () => match }, $transaction: transaction })
+      const received = []
+      const unsubscribe = subscribeToBalls((event) => received.push(event.seq))
+      const commentary = vi.fn()
+      try {
+        await startSimulator('demo', {
+          clock: () => Date.now(), enqueueCommentary: commentary,
+          deliveryPicker: () => ({ batRuns: 1, extras: 0, isLegal: true, isWicket: false }),
+        })
+        expect(await startSimulator('demo')).toBe(false)
+        await vi.advanceTimersByTimeAsync(999)
+        expect(received).toEqual([])
+        expect(tx.writes).toHaveLength(1)
+        await vi.advanceTimersByTimeAsync(1)
+        if (outcome === 'read failed' || outcome === 'conflict') {
+          expect(received).toEqual([])
+          expect(tx.writes).toHaveLength(1)
+          await vi.advanceTimersByTimeAsync(2000)
+        }
+        expect(received).toEqual(outcome === 'conflict' ? [] : [8])
+        expect(commentary).toHaveBeenCalledTimes(received.length)
+        expect(tx.writes).toHaveLength(outcome === 'rolled back' ? 2 : 1)
+        expect(match.simulatorState.runs).toBe(1)
+        expect(tx.ball.findUnique).toHaveBeenCalledTimes(
+          outcome === 'rolled back' ? 0 : outcome === 'committed' ? 1 : 2,
+        )
+      } finally {
+        unsubscribe()
+      }
+    },
+  )
+
+  it('recovers a lost implicit commit response from the stored ball without awaiting AI', async () => {
+    vi.useFakeTimers()
+    const match = {
+      id: 'demo', status: 'live', currentCycle: 4, lastSeq: 79, teamAId: 1, teamBId: 2,
+      teamA: { players: [{ id: 11, name: 'A' }, { id: 12, name: 'B' }] },
+      teamB: { players: [{ id: 21, name: 'C' }] },
+      simulatorState: {
+        cycle: 4, inningsNumber: 1, inningsId: 40, battingTeamId: 1, bowlingTeamId: 2,
+        runs: 0, wickets: 0, legalBalls: 0, strikerId: 11, nonStrikerId: 12, bowlerId: 21,
+        batterIds: [11, 12], bowlerIds: [21], nextBatterIndex: 2, bowlerIndex: 0,
+      },
+    }
+    const tx = deliveryTx(match)
+    const prisma = {
+      match: { findUnique: async () => match },
+      $transaction: vi.fn((work) => work(tx)),
+      $queryRaw: vi.fn(async (...args) => {
+        const [row] = await tx.$queryRaw(...args)
+        tx.ball.findUnique.mockResolvedValue({
+          ...row, matchId: 'demo', seq: 81, cycle: 4, inningsId: 40, ballNumber: 2, overNumber: 1,
+          strikerId: 11, nonStrikerId: 12, bowlerId: 21, batRuns: 2, extras: 0, extraType: null,
+          isLegal: true, isWicket: false, inningsRuns: 4, inningsWickets: 0, legalBalls: 2,
+        })
+        throw Object.assign(new Error('Lost query response'), { code: 'P2010' })
+      }),
+    }
+    getPrismaClient.mockReturnValue(prisma)
+    const received = []
+    const unsubscribe = subscribeToBalls((event) => received.push(event.seq))
+    const commentary = vi.fn(() => new Promise(() => {}))
+    const picker = vi.fn(() => ({ batRuns: 2, extras: 0, isLegal: true, isWicket: false }))
+    try {
+      await startSimulator('demo', {
+        clock: () => Date.now(), deliveryPicker: picker, enqueueCommentary: commentary,
+      })
+      await vi.advanceTimersByTimeAsync(2_999)
+      expect(received).toEqual([80])
+      expect(match.lastSeq).toBe(81)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(received).toEqual([80, 81])
+      expect(tx.ball.findUnique).toHaveBeenCalledOnce()
+      expect(tx.writes).toHaveLength(2)
+      expect(picker).toHaveBeenCalledTimes(2)
+      expect(commentary).toHaveBeenCalledTimes(2)
+    } finally {
+      unsubscribe()
+    }
   })
 
   it('waits for an in-flight delivery transaction on shutdown and schedules no later ticks', async () => {
@@ -308,46 +412,12 @@ describe('simulator delivery publication', () => {
       simulatorState,
       innings: [],
     }
-    const inningsUpdates = []
-    const tx = {
-      $queryRaw: vi.fn().mockImplementation(async (strings) => {
-        if (strings.join('').includes('UPDATE "Prediction"')) return [{ id: 19, userId: 9, points: 10 }]
-        if (strings.join('').includes('WITH totals')) return [{
-          matchId: 'demo', userId: 9, name: 'Fan', points: 10, predictionCount: 1, rank: 1,
-        }]
-        return [{
-          id: 'demo', teamAId: 1, teamBId: 2, currentCycle: match.currentCycle, lastSeq: match.lastSeq,
-          status: match.status, simulatorState: match.simulatorState,
-          teamAName: 'India', teamBName: 'Australia',
-        }]
-      }),
-      match: {
-        findUnique: vi.fn().mockImplementation(async () => match),
-        update: vi.fn().mockImplementation(async ({ data }) => Object.assign(match, data)),
-      },
-      innings: {
-        update: vi.fn().mockImplementation(async ({ data }) => { inningsUpdates.push(data) }),
-        create: vi.fn().mockImplementation(async ({ data }) => ({ id: 30, ...data })),
-      },
-      player: {
-        findMany: vi.fn().mockImplementation(async ({ where }) => where.teamId === 1
-          ? [{ id: 11, battingOrder: 1, isBowler: true }, { id: 12, battingOrder: 2, isBowler: true }]
-          : [{ id: 21, battingOrder: 1, isBowler: true }, { id: 22, battingOrder: 2, isBowler: false }]),
-      },
-      ball: {
-        aggregate: vi.fn().mockResolvedValue({ _sum: { batRuns: 1, extras: 0 } }),
-        create: vi.fn().mockImplementation(async ({ data }) => ({
-          ...data,
-          createdAt: new Date('2026-12-23T00:00:00.000Z'),
-          striker: { id: data.strikerId, name: `Player ${data.strikerId}` },
-          nonStriker: { id: data.nonStrikerId, name: `Player ${data.nonStrikerId}` },
-          bowler: { id: data.bowlerId, name: `Player ${data.bowlerId}` },
-        })),
-      },
-      prediction: { updateMany: vi.fn().mockResolvedValue({ count: 0 }) },
-    }
+    const tx = deliveryTx(match)
     const prisma = {
       match: { findUnique: vi.fn().mockResolvedValue(match) },
+      $queryRaw: vi.fn(async () => [{
+        matchId: 'demo', userId: 9, name: 'Fan', points: 10, predictionCount: 1, rank: 1,
+      }]),
       $transaction: vi.fn((callback) => callback(tx)),
     }
     getPrismaClient.mockReturnValue(prisma)
@@ -381,11 +451,11 @@ describe('simulator delivery publication', () => {
     expect(events[0]).toMatchObject({ seq: 10, cycle: 1, innings: 2, totalRuns: 10 })
     expect(summaries).toEqual([{ job: { matchId: 'demo', cycle: 1, innings: 2 }, publishedBallCount: 1 }])
     expect(match).toMatchObject({ status: 'completed', currentCycle: 1, lastSeq: 10 })
-    expect(inningsUpdates.at(-1)).toMatchObject({ status: 'completed', result: 'Australia won by 10 wickets' })
-    expect(tx.ball.aggregate).toHaveBeenCalledWith({
-      where: { inningsId: 20, overNumber: 20 }, _sum: { batRuns: true, extras: true },
-    })
-    expect(tx.$queryRaw.mock.calls.some(([strings]) => strings.join('').includes('UPDATE "Prediction"'))).toBe(true)
+    expect(tx.writes[0].values).toContain('Australia won by 10 wickets')
+    expect(tx.writes[0].saved.settled).toBe(true)
+    expect(tx.$queryRaw).toHaveBeenCalledTimes(2)
+    expect(prisma.$queryRaw).toHaveBeenCalledOnce()
+    expect(prisma.$queryRaw.mock.invocationCallOrder[0]).toBeGreaterThan(tx.$queryRaw.mock.invocationCallOrder[1])
     expect(leaderboardEvents[0]).toMatchObject({
       type: 'leaderboard_update', matchId: 'demo', cycle: 1, innings: 2, over: 20,
       leaderboard: [{ rank: 1, user: { id: 9, name: 'Fan' }, points: 10 }],

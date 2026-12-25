@@ -154,7 +154,6 @@ model Ball {
   bowler                   Player            @relation("Bowler", fields: [bowlerId], references: [id])
 
   @@unique([matchId, seq])
-  @@index([matchId, seq])
   @@index([inningsId, overNumber])
 }
 

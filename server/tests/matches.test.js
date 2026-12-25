@@ -184,7 +184,7 @@ describe('match read APIs', () => {
 
     expect(response.status).toBe(200)
     expect(Date.parse(response.body.nextCycleAt) - completedAt.getTime()).toBeGreaterThanOrEqual(500)
-    expect(Date.parse(response.body.nextCycleAt) - completedAt.getTime()).toBeLessThanOrEqual(3_000)
+    expect(Date.parse(response.body.nextCycleAt) - completedAt.getTime()).toBeLessThanOrEqual(10_000)
   })
 
   it('keeps a completed match on its final innings and exposes the persisted result', async () => {

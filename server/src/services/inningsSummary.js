@@ -1,6 +1,7 @@
 import { logDiagnostic, safeErrorCategory } from '../diagnostics.js'
 import { getPrismaClient } from '../db/client.js'
 import { logSafeError } from '../logging.js'
+import { waitForRecoverySlot } from './recoveryPriority.js'
 import { aiCoordinator } from './aiCoordinator.js'
 import { publishMatchEvent } from './ballBus.js'
 
@@ -160,6 +161,7 @@ export function createInningsSummaryService({
   publish = publishMatchEvent,
   env = process.env,
   schedule = queueMicrotask,
+  recoverySlot = waitForRecoverySlot,
   setTimer = setTimeout,
   clearTimer = clearTimeout,
 } = {}) {
@@ -192,6 +194,7 @@ export function createInningsSummaryService({
     if (stopped || recoveryTimer) return
     recoveryTimer = setTimer(() => {
       recoveryTimer = null
+      if (recoveryPromise) return scheduleRecovery()
       void recover(recoveryMatchId).catch((error) => logSafeError('Innings summary recovery failed', error))
     }, RECOVERY_RETRY_MS)
     recoveryTimer?.unref?.()
@@ -212,10 +215,6 @@ export function createInningsSummaryService({
 
   async function persistSummary(facts, generated) {
     const prisma = prismaProvider()
-    const existing = await prisma.inningsSummary.findUnique({
-      where: { matchId_cycle_inningsNumber: { matchId: facts.matchId, cycle: facts.cycle, inningsNumber: facts.innings } },
-    })
-    if (existing) return existing
     let summary
     try {
       summary = await prisma.inningsSummary.create({
@@ -306,7 +305,9 @@ export function createInningsSummaryService({
       return false
     }
     queuedKeys.add(key)
-    pending.push({ ...job, recovery })
+    const firstRecovery = pending.findIndex((item) => item.recovery)
+    if (!recovery && firstRecovery >= 0) pending.splice(firstRecovery, 0, { ...job, recovery })
+    else pending.push({ ...job, recovery })
     stats.enqueued += 1
     schedule(pump)
     return true
@@ -331,9 +332,11 @@ export function createInningsSummaryService({
         })
         if (!rows.length) break
         cursor = rows.at(-1).id
-        recovered += rows.length
-        for (const row of rows) enqueue({ matchId: row.matchId, cycle: row.cycle, innings: row.number }, { recovery: true })
-        await waitForIdle()
+        for (const row of rows) {
+          if (!await recoverySlot(() => stopped)) break
+          if (enqueue({ matchId: row.matchId, cycle: row.cycle, innings: row.number }, { recovery: true })) recovered++
+          await waitForIdle()
+        }
         if (rows.length < Math.min(pageSize, QUEUE_CAPACITY)) break
       }
       logDiagnostic({ event: 'innings_summary.recovery_complete', matchId, recovered, highWaterId })
@@ -359,11 +362,14 @@ export function createInningsSummaryService({
 
   async function stop() {
     stopped = true
+    // Unstarted jobs remain discoverable in the database after a restart.
+    pending.length = 0
+    notifyIdle()
     if (recoveryTimer) clearTimer(recoveryTimer)
     recoveryTimer = null
     if (recoveryPromise) await Promise.allSettled([recoveryPromise])
     while (pending.length || active.size) {
-      if (active.size) await Promise.allSettled([...active])
+      if (active.size) await Promise.allSettled(active)
       else break
     }
   }

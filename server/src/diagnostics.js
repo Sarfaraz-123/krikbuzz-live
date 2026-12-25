@@ -20,6 +20,8 @@ const allowedFields = new Set([
   'mode', 'port', 'tlsMode', 'configured', 'parseable', 'count', 'errorName', 'reason',
   'failureSinceLastCommit', 'gapPhase',
   'retryAttempt', 'retryDelayMs',
+  'selected', 'enqueued', 'pages', 'pageSize', 'highWaterSeq', 'recovered', 'highWaterId', 'blocked',
+  'source', 'persistenceDurationMs', 'retryElapsedMs', 'reconciled', 'serverMs',
   'operationId', 'step', 'statementType', 'target', 'queryCount', 'databaseCode', 'databaseErrorShape', 'databasePosition',
 ])
 
@@ -92,7 +94,7 @@ export async function measureDatabaseOperation(callback, {
   const id = operationId ?? randomUUID()
   const startedAt = monotonicNow()
   try {
-    const result = await withDatabaseContext({ operation, operationId: id, step, requestId, matchId }, callback)
+    const result = await withDatabaseContext({ operation, operationId: id, step, requestId, matchId }, async () => callback())
     logDiagnostic({
       event: 'db.operation', operation, operationId: id, step, requestId, matchId,
       success: true, durationMs: rounded(monotonicNow() - startedAt),
@@ -101,7 +103,7 @@ export async function measureDatabaseOperation(callback, {
   } catch (error) {
     logDiagnostic({
       event: 'db.operation', operation, operationId: id, step, requestId, matchId,
-      success: false, durationMs: rounded(monotonicNow() - startedAt),
+      success: false, durationMs: rounded(monotonicNow() - startedAt), databaseCode: databaseErrorCode(error),
       prismaCode: typeof error?.code === 'string' ? error.code : null,
       errorCategory: safeErrorCategory(error),
     })
@@ -113,7 +115,7 @@ export function setPoolStatsProvider(provider) {
   poolStatsProvider = typeof provider === 'function' ? provider : () => null
 }
 
-function readPoolStats() {
+export function readPoolStats() {
   try {
     return poolStatsProvider()
   } catch {
@@ -125,9 +127,19 @@ function rounded(value) {
   return Number.isFinite(value) ? Number(value.toFixed(2)) : null
 }
 
+export function databaseErrorCode(error) {
+  const cause = error?.meta?.driverAdapterError?.cause
+  const code = [error?.meta?.code, cause?.originalCode, cause?.code, error?.cause?.code]
+    .find((value) => typeof value === 'string' && /^[0-9A-Z]{5}$/.test(value))
+  return code ?? null
+}
+
 export function safeErrorCategory(error) {
   const code = typeof error?.code === 'string' ? error.code : ''
-  const databaseCode = typeof error?.meta?.code === 'string' ? error.meta.code : ''
+  const databaseCode = databaseErrorCode(error)
+  if (databaseCode === '55P03') return 'lock_unavailable'
+  if (databaseCode === '40P01') return 'deadlock'
+  if (databaseCode === '57014') return 'query_cancelled'
   if (code === 'P2010') {
     if (databaseCode === '42601') return 'sql_syntax_error'
     if (databaseCode === '42P01') return 'sql_missing_relation'
@@ -189,11 +201,11 @@ export function routeTemplate(req) {
 }
 
 export function diagnosticsMiddleware(req, res, next) {
+  const requestId = createRequestId()
+  req.diagnosticRequestId = requestId
   if (!diagnosticsEnabled()) return next()
 
-  const requestId = createRequestId()
   const startedAt = monotonicNow()
-  req.diagnosticRequestId = requestId
   res.setHeader('x-request-id', requestId)
   res.once('finish', () => {
     logDiagnostic({
@@ -231,10 +243,11 @@ export async function runMeasuredTransaction(prisma, callback, {
     operationId,
     requestId,
     matchId,
-    acquisitionMs: callbackStartedAt === undefined ? null : rounded(callbackStartedAt - startedAt),
-    executionMs: callbackStartedAt === undefined || callbackFinishedAt === undefined
+    acquisitionMs: rounded((callbackStartedAt ?? completedAt) - startedAt),
+    executionMs: callbackStartedAt === undefined
       ? null
-      : rounded(callbackFinishedAt - callbackStartedAt),
+      : rounded((callbackFinishedAt ?? completedAt) - callbackStartedAt),
+    databaseCode: databaseErrorCode(error),
     commitAcknowledgementMs: callbackFinishedAt === undefined ? null : rounded(completedAt - callbackFinishedAt),
     durationMs: rounded(completedAt - startedAt),
     failurePhase: error ? callbackStartedAt === undefined ? 'acquisition' : callbackFinishedAt === undefined ? 'execution' : 'commit' : null,

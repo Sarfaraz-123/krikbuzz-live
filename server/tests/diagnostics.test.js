@@ -107,6 +107,16 @@ describe('opt-in diagnostics', () => {
     expect(safeErrorCategory(Object.assign(new Error('host name does not match certificate'), { code: 'P1011' }))).toBe('tls_hostname_validation')
   })
 
+  it('classifies SQLSTATE from raw-query adapter errors without exposing messages', () => {
+    const failure = (originalCode) => ({
+      code: 'P2010', meta: { driverAdapterError: { cause: { originalCode, originalMessage: 'private' } } },
+    })
+    expect(safeErrorCategory(failure('55P03'))).toBe('lock_unavailable')
+    expect(safeErrorCategory(failure('40P01'))).toBe('deadlock')
+    expect(safeErrorCategory(failure('57014'))).toBe('query_cancelled')
+    expect(safeErrorCategory(failure('42601'))).toBe('sql_syntax_error')
+  })
+
   it('reports only sanitized PostgreSQL connection mode and TLS settings', () => {
     expect(describeConnectionUrl('postgresql://private:secret@aws-0-example.pooler.supabase.com:5432/postgres?sslmode=require'))
       .toEqual({ configured: true, mode: 'session_pooler', port: '5432', tlsMode: 'require' })

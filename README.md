@@ -21,7 +21,7 @@ The hackathon brief asks for a mobile-first cricket experience that fans can kee
 | Status | What is present |
 | --- | --- |
 | Implemented | Backend health, auth, match reads, scorecards, predictions, leaderboard, and moderated match chat; per-user chat rate limiting; same-server WebSocket broadcasting and ordered delivery replay; persisted match results and automatic cycle transition; API-backed match listing and detail; sequence-aware score, scorecard, delivery, and chat synchronization; reconnect recovery; responsive Midnight Teal UI with compact traditional scorecard tables and innings/cycle summaries. |
-| Automated checks | Backend: 170 tests across 16 files. Frontend: 93 tests across 7 files. Client lint and production build pass. Frontend requests use controlled transports; most backend unit/API tests mock Prisma. The opt-in chat and prediction verifications use temporary configured-database records. |
+| Automated checks | 193 backend tests across 19 files and 100 frontend tests across 7 files passed on Windows. Most backend tests mock Prisma. The client built successfully. Windows blocked the Oxlint 1.99 native binding. Oxlint 1.98 passed with the same client configuration. |
 | Day 3 / Phase 3.8 | Prediction, leaderboard, fan chat, shared JWT session handling, and admin moderation integration are implemented. Automated suites and controlled live-database verifications pass; temporary prediction verification covers two innings and a new cycle. Browser-level cross-panel session and viewport checks remain outstanding. |
 | Day 4 / Phase 4.1 | Reusable free-only Groq/OpenRouter/Gemini AI service, provider configuration, sanitized catalog verification, bounded retries/cooldowns, and focused tests are implemented. |
 | Day 4 / Phase 4.2 | Non-blocking, bounded per-delivery commentary generation is wired after commit and score broadcast. Groq is primary, OpenRouter is fallback, and unsafe or failed generations use deterministic stored-data commentary. |
@@ -30,7 +30,7 @@ The hackathon brief asks for a mobile-first cricket experience that fans can kee
 | Day 4 / Phases 4.7–4.8 | Player wicket-takers are distinguished from team wickets and bowling-figure questions include available bowlers. A shared bounded priority coordinator places interactive Q&A ahead of commentary and summaries; restart commentary recovery uses a labelled deterministic fallback so it consumes no provider quota. |
 | Day 4 / Phase 4.9 | Completed innings enqueue an asynchronous, idempotent summary job. Summaries persist exactly three grounded highlights per match/cycle/innings, replay through an independent `innings_summary` WebSocket event, and render in the Commentary feed with AI or data-based fallback attribution. |
 | Day 4 / Phase 4.10 | Final automated regression, schema validation, lint and production build are run with mocked AI providers. Live provider checks are not repeated; persistence migration status and any real-database verification are reported separately. |
-| Backend stability | The final 375-request local REST run passed. A 50-client, 20-delivery WebSocket run preserved every event, but its p95 generation-to-receipt latency exceeded one second. Recent cadence diagnostics show occasional >3-second gaps during successful but slow database transactions. |
+| Backend stability | The earlier 375-request local REST run passed. [Phase 5.3.1 measurements](docs/phase-5.3.1.md) cover the revised scoring path, 50 concurrent sockets, background recovery, Windows standby and Supabase latency. |
 | Phase 2.6 status | Remains open: the latest delivery sample did not meet the 3-second maximum, and the one-second 50-client delivery target is not established. Public-network latency and browser checks across all requested viewports remain unverified. |
 | Fixtures | Contract-shaped examples remain under `client/src/data/fixtures.js` for tests. The normal app does not fall back to fixtures when the backend is unavailable. |
 | Manual checks reported by the project owner | Before this UI pass, live score/scorecard updates, innings transition, chase metrics, match result, automatic cycle restart, WebSocket reconnect, missed-delivery replay, outage recovery, and mobile responsiveness were reported working locally. |
@@ -50,7 +50,7 @@ The hackathon brief asks for a mobile-first cricket experience that fans can kee
 - The seed creates or updates an admin account, India and Australia, 22 players, and the `demo` match with its initial innings state.
 - The server connects to PostgreSQL through Prisma and starts the in-process `demo` simulator during startup. Each simulator tick stores a ball and updates the innings and match state in a transaction. Delivery sequence numbers increase from the match’s stored `lastSeq`.
 - The simulator targets a two-second interval and begins its first tick immediately. A short local run showed five consecutive persisted balls with gaps of about 2.0–2.1 seconds; this is not a long-duration or load test.
-- When the second innings ends, its transaction stores the result and marks the match completed without advancing the cycle. The match stays completed for `MATCH_INTERVAL_MS` (default 500 ms, configurable from 500 to 3000), then the next cycle starts. The result is derived from persisted target, runs, wickets, and team IDs; tied scores are labelled `Match tied`.
+- When the second innings ends, its transaction stores the result and marks the match completed without advancing the cycle. The match stays completed for `MATCH_INTERVAL_MS` (default 10,000 ms), then the next cycle starts. The result uses the persisted target, runs, wickets, and team IDs. Ties are labelled `Match tied`.
 - Match detail includes a server-derived `nextCycleAt` deadline and up to 20 recent persisted completed-cycle summaries. The scoreboard countdown follows that deadline after refresh/reconnect. The delivery timeline renders the previous result and an innings transition summary without assigning lifecycle events delivery sequence numbers.
 - `lastSeq` is preserved when the next cycle is created. Reconnecting during the completed pause receives the completed REST snapshot; the next cycle’s first ball continues the WebSocket sequence. Match and scorecard snapshots are retried if their cycle values straddle a cycle transition.
 - Error logging records the error type and code without printing the full error message, which could contain connection details.
@@ -285,7 +285,7 @@ Copy the root `.env.example` to `server/.env` only if `server/.env` does not alr
 | `JWT_SECRET` | Yes | Secret used to sign and verify auth tokens. Choose a long random value and keep it out of Git. |
 | `PORT` | No | HTTP server port; defaults to `3000`. |
 | `DELIVERY_INTERVAL_MS` | No | Elapsed-time-aware target between simulator tick starts, including database transaction work. Defaults to `2000` ms; accepted range is `500`–`3000` ms. Database/network failures can still exceed the target and are reported by diagnostics. |
-| `MATCH_INTERVAL_MS` | No | Minimum completed-match pause before the next `demo` cycle, in milliseconds. Defaults to `500`; accepted range is `500`–`3000`. The scheduler aligns the next delivery with the active cadence after cycle initialization. |
+| `MATCH_INTERVAL_MS` | No | Minimum completed-match pause before the next `demo` cycle, in milliseconds. Defaults to `10000` with an accepted range of `500`–`10000`. |
 | `DIAGNOSTICS_ENABLED` | No | Set to `true` for structured request, database, simulator, pool, and WebSocket timing logs. Disabled by default. |
 | `DIAGNOSTICS_LOG_FILE` | No | Diagnostic JSONL path, relative to the backend working directory; defaults to `logs/diagnostics.jsonl`. The generated `server/logs/` directory is Git-ignored. |
 | `ADMIN_EMAIL` | For seeding | Email for the seeded admin account. |
@@ -308,7 +308,7 @@ Copy the root `.env.example` to `server/.env` only if `server/.env` does not alr
 | `AI_COMMENTARY_FLUSH_MS` | No | Maximum queue wait before a partial batch is generated, default 1000 ms (bounded to 0–30000). |
 | `AI_COMMENTARY_CONCURRENCY` | No | Concurrent AI batches, default 1 (bounded to 1–8). |
 | `AI_COMMENTARY_QUEUE_CAPACITY` | No | Pending plus in-flight delivery capacity, default 100 (bounded to 1–5000); overflow immediately uses a deterministic line. |
-| `AI_COMMENTARY_RECOVERY_LIMIT` | No | Maximum unfinished deliveries in each startup/recovery page, default 6 and capped at 500; pages drain sequentially through the startup high-water sequence. |
+| `AI_COMMENTARY_RECOVERY_LIMIT` | No | Maximum unfinished deliveries in each recovery page. Defaults to 6 and is capped at 24. Restart scans process one page at a time through the initial sequence watermark. |
 | `AI_INNINGS_SUMMARY_RECOVERY_PAGE_SIZE` | No | Completed unsummarized innings scanned per restart-recovery page, default 12 and capped at 100. |
 | `VITE_API_BASE_URL` | No | Public API origin (scheme and host only) for deployments where frontend and backend use different origins. Leave blank for same-origin `/api` requests. Never put secrets here. |
 | `VITE_WS_BASE_URL` | No | Optional public WebSocket origin (scheme and host only). Leave blank to derive `ws://` or `wss://` from the API/page origin. Never put secrets here. |
@@ -511,7 +511,7 @@ Example leaderboard frame:
 }
 ```
 
-The server automatically starts the seeded `demo` simulator on startup, so a request to start `demo` again in that same process returns `409`. Active simulator tick starts are aligned to `DELIVERY_INTERVAL_MS` (2000 ms by default); transaction time is included in the schedule rather than followed by a fixed sleep. After the second innings completes, the API and scorecard expose the result for at least `MATCH_INTERVAL_MS` (500 ms by default) before the next cycle starts. The scheduler aligns the first new delivery with the active cadence after cycle initialization. Database/network failures can exceed the three-second delivery requirement; cadence must be verified against actual persisted timestamps.
+The server automatically starts the seeded `demo` simulator. A second start in that process returns `409`. The two-second tick schedule includes database time. After the second innings, the API and scorecard expose the result for `MATCH_INTERVAL_MS` (10 seconds by default) before the next cycle starts. Measure both active-play cadence and the time to resume after the pause.
 
 Chat uses `GET /api/matches/:id/chat` for approved bounded history and `beforeId` for older pages. On reconnect, the browser requests messages after its last received chat-message ID and merges REST recovery with approved live frames by message ID. Chat message IDs are independent from the global delivery `seq` and never advance it. Gemini safe decisions are approved automatically; messages needing review remain pending until an admin approves them. Rejected and pending messages are not returned publicly or broadcast. Messages are rendered as plain text in the client. Moderation runs before any database write and outside simulator transactions.
 
@@ -628,6 +628,29 @@ The server rejects a future cursor before WebSocket upgrade with HTTP `400`, whi
 The utility is tested with controlled sockets and timers. A future cursor is rejected before WebSocket upgrade; browser WebSocket APIs do not expose the HTTP status, so transient retries eventually reach `disconnected`. The page offers a manual retry that refetches authoritative snapshots and starts from the lower current watermark.
 
 ## Testing
+
+### Phase 5.3.1 timing checks on Windows
+
+Run these commands from the repository root with Node 22 and the private server configuration in place. Each command starts its own loopback server, appends real deliveries to `demo`, and stops the server at the end. Run only one against the database at a time. The last command uses the configured AI providers if available.
+
+```powershell
+Set-Location server
+.\scripts\benchmark-live.ps1 simulator 45 5
+.\scripts\benchmark-live.ps1 recovery 45 5
+.\scripts\benchmark-live.ps1 normal 600 50
+```
+
+The PowerShell wrapper requests system availability only while the command runs. It releases that request on exit and leaves power settings unchanged. Where PowerShell scripts are restricted, use `npm.cmd run benchmark:live -- normal 600 50` and keep the host awake for the full run.
+
+The arguments select the mode, duration in seconds and number of clients. The simulator control skips the workers. The recovery control processes unfinished records without generating new live commentary or summaries. The normal run enables both live work and recovery, including the usual deterministic fallback. Each scan fixes its upper bound at startup. Historical commentary uses a joined read and a conditional batch update. Commentary batches and summary jobs share a throttle and defer to scoring and queued database requests.
+
+Each run writes an individual JSON report and redacted JSONL diagnostics in `server/logs`. Observers synchronize before scoring starts. Timings use the same machine's monotonic clock. The report compares client sequences and scores to persisted rows and checks a separate replay from up to ten deliveries behind the final head. Any missed, duplicate, out-of-order or mismatched delivery, failed transaction, or timing violation fails the check. The report retains full cycle gaps and subtracts only the configured pause when checking for excess delay. Innings changes count as active play.
+
+Ordinary deliveries use one PostgreSQL statement with an implicit commit. The database locks the match, checks its sequence and saved state, updates the innings and match, inserts the ball and settles completed overs atomically. The first delivery after an innings change, innings completion and reconciliation use an explicit transaction. This lets the simulator see concurrent predictions before closing any unplayed overs. Lost acknowledgements require a fresh locked read and matching persisted ball before publication. Only committed deliveries reach the socket hub. Leaderboard reads and AI work follow the score broadcast.
+
+`atomicIncludingCommitMs` includes the database round trip and implicit commit. Explicit transaction timings separate pool checkout, acquisition including BEGIN, lock/read, write and commit acknowledgement. PostgreSQL clock samples show elapsed time through the lock and write inside the statement. The independent warm `SELECT 1` round trip includes driver, transport, pooler and database overhead. `Ball.createdAt` records transaction start, so the benchmark also reports those intervals separately from commit acknowledgements.
+
+### Test suites and integration checks
 
 From the repository root, run the backend tests and, when a configured live database is available, the chat integration check:
 
@@ -788,7 +811,7 @@ socket.onmessage = ({ data }) => {
 - The match summary list refreshes every 30 seconds and when the browser regains focus. A detail view uses its active socket and refreshes snapshots after sync and innings/cycle boundaries.
 - When recent history retrieval fails but the socket remains available, the view keeps functioning and shows a history warning; it does not invent deliveries.
 - Required run rate uses the simulator’s current 120-legal-ball limit because the match API does not expose an innings quota.
-- A completed demo cycle is retained for the configured inter-match pause (default 500 ms) before the next cycle. The backend persists the innings result and completed status; the UI refreshes from that authoritative snapshot.
+- A completed demo cycle is retained for the configured inter-match pause (default 10 seconds) before the next cycle. The backend persists the innings result and completed status. The UI refreshes from that snapshot.
 - The recent delivery feed keeps up to 50 balls and adds persisted match-result and innings-transition summaries. Prior completed-cycle result metadata is bounded to the latest 20 cycles; the current-over strip is restricted to the newest cycle and innings.
 - The scorecard response contains dismissal counts but no dismissal type or reliable participation/did-not-bat flag. The UI shows `Out` for recorded dismissals and only shows `Not out` for a batter with faced balls and no recorded dismissal.
 - Total extras are derivable from the full scorecard aggregates, but the API has no extras breakdown or maidens. The UI does not derive fall of wickets from its bounded delivery feed.

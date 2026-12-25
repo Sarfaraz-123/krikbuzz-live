@@ -11,11 +11,11 @@ import { createWebSocketHub } from './services/websocketHub.js'
 import { commentaryPersistence } from './services/commentaryPersistence.js'
 import { inningsSummaryService } from './services/inningsSummary.js'
 
-function listen(server, port) {
+function listen(server, port, host) {
   return new Promise((resolveListen, reject) => {
     const onError = (error) => reject(error)
     server.once('error', onError)
-    server.listen(port, () => {
+    server.listen(port, host, () => {
       server.off('error', onError)
       resolveListen()
     })
@@ -29,6 +29,7 @@ function closeHttpServer(server) {
 
 export async function startServer({
   port = Number(process.env.PORT || 3000),
+  host,
   installSignalHandlers = true,
   prismaProvider = getPrismaClient,
   simulatorStarter = startSimulator,
@@ -107,7 +108,7 @@ export async function startServer({
       runtime: describeConnectionUrl(process.env.DATABASE_URL),
       migration: describeConnectionUrl(process.env.DIRECT_URL || process.env.DATABASE_URL),
     })
-    await listen(server, port)
+    await listen(server, port, host)
     // Simulator work can mutate PostgreSQL, so it must never begin until this
     // process owns its HTTP port. A failed bind exits through the cleanup path.
     if (installSignalHandlers) {

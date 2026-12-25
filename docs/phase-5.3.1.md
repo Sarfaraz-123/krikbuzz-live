@@ -1,6 +1,10 @@
 # Phase 5.3.1 verification on Windows
 
-**The live-provider run passed persistence and ordering checks but missed both strict timing targets.** The 600-second run produced 289 new deliveries (18,548–18,836) and 14,450 matching receipts on 50 loopback WebSocket clients. There were zero failed transactions, retries, missing events, duplicates, out-of-order events, score mismatches or socket errors. A separate reconnect replayed ten balls in order.
+**Strict performance acceptance failed.** The 600-second live-provider run produced 289 new deliveries (18,548–18,836) and 14,450 matching receipts on 50 loopback WebSocket clients. There were zero failed transactions, retries, missing events, duplicates, out-of-order events, score mismatches or socket errors. A separate reconnect replayed ten balls in order.
+
+- **Cadence** exceeded three seconds in 3 of 286 active intervals. The longest was 3,706.95 ms. Two planned match pauses are accounted for separately.
+- **Score latency** exceeded one second for 4 of 289 deliveries. All 50 clients were late on each of those deliveries, accounting for 200 of 14,450 receipts. All four had already exceeded one second by the time the server received the commit acknowledgement.
+- **Remote database latency** remains a constraint. The independent warm query peaked at 1,362.05 ms. The longest delay from commit acknowledgement to client receipt was 23.21 ms. The measurements cannot isolate the network, pooler and database contributions.
 
 ## Controlled comparisons
 
@@ -54,7 +58,11 @@ There were two completed-match pauses. The full gaps were 11,628.57 and 11,540.1
 
 At 18,591 starting an explicit transaction took 1,349.25 ms before the lock read. Near 18,822 the independent warm query took 1,052.62 and 1,362.05 ms. The pool peaked at ten connections and 41 queued requests, but none of 289 scoring checkouts saw existing waiters. No blocked sessions were observed in 199 successful probes. The client spent most of the slow intervals waiting for the remote database path. These samples cannot separate transport, pooler, commit flush and host scheduling delays precisely. A single round trip can exceed the one-second budget. Test an always-awake host near the Supabase region and compare the direct endpoint over IPv6 if available. See [Supabase connection modes](https://supabase.com/docs/guides/database/connecting-to-postgres).
 
-The live queue persisted 36 AI lines and 253 deterministic lines. Fallback categories included 130 validation outcomes, 63 rate limits, 56 cooldowns and four other outcomes. One summary used AI and two used deterministic highlights. Neither queue overflowed. The control jobs used no live providers. The final read-only audit verified all 989 new balls (17,892–18,880), including the controls, against recomputed runs, wickets and legal balls. All ten touched innings matched. No commentary or summaries were pending. The database held cycle 80, sequence 18,880.
+## AI coverage and persistence
+
+Deterministic fallback supplied **253 of 289 commentary lines (87.54%)**. AI supplied 36 (12.46%). Fallback reasons included 130 validation outcomes, 63 rate limits, 56 cooldowns and four other outcomes. Two of three summaries used deterministic highlights. Neither queue overflowed. The control jobs used no live providers.
+
+The final read-only audit verified all 989 new balls (17,892–18,880), including the controls, against recomputed runs, wickets and legal balls. All ten touched innings matched. No commentary or summaries were pending. The database held cycle 80, sequence 18,880 at the time of that audit.
 
 ## Additional failures and recovery
 
@@ -66,8 +74,17 @@ Fault injection used an isolated TLS-verified local PostgreSQL 17.12 database. T
 
 ## Repository and checks
 
-The clean clone on main at c75c1c7 had no local Day 5 work. Supabase had four applied migrations and the checkout had three. PostgreSQL statement statistics retained the original index migration SQL. All four restored migration files match their applied checksums, allowing Windows line endings. No Supabase DDL, seeding, data deletion or migration history edits were performed.
+The clean clone on `main` at `c75c1c7` had no local Day 5 work. Supabase had four applied migrations and the checkout had three. PostgreSQL statement statistics retained the original index migration SQL. Commit `bc4c84a` contains the recovered migration, scoring optimizations, benchmark tools and regression tests.
 
-Portable Node 22.24.0, npm 10.9.9 and Prisma 7.10.1 were used. Backend tests passed 193/193 and frontend tests passed 100/100. The production build, Prisma validation, migration status and whitespace checks passed. Windows Application Control blocked the locked Oxlint 1.99 native binding. Oxlint 1.98 checked 34 client files and 15 changed server files without findings. The private JWT secret was unset, so benchmarks used temporary process-only secrets. The server needs a saved JWT secret for regular startup.
+The checkpoint recheck found the schema up to date. All four Git migration files matched their applied SHA-256 checksums exactly. The three older Windows working copies matched after CRLF normalization. The recovered `20261225090000_drop_redundant_ball_match_seq_index` file matched byte for byte in both Git and the checkout (`88a1f4aa4de83c5eaca72203e9f4a5a6f02d518b9b2cd902868392afe4cf9c25`). No Supabase DDL, seeding, data deletion or migration history edits were performed.
+
+Phase 5.3.1 verification used Prisma 7.10.1. Backend tests passed 193/193 and frontend tests passed 100/100. The production build, Prisma validation, migration status and whitespace checks passed.
+
+### Windows limitations
+
+- Node.js and npm were absent from the default PATH. Verification used portable Node.js 22.24.0 and npm 10.9.9 from a temporary directory outside Git. A fresh shell needs Node.js 22 on its PATH.
+- The private `JWT_SECRET` was unset. The benchmarks used temporary process-only secrets. Regular server startup requires a private signing secret.
+- Windows Application Control blocked the locked Oxlint 1.99 native binding. Oxlint 1.98 checked 34 client files and 15 changed server files without findings. Lint with the locked version remains unverified.
+- The machine's restricted PowerShell execution policy prevents direct execution of the benchmark wrapper. The npm command works with `npm.cmd` and requires the host to stay awake through the run.
 
 The benchmark JSON and JSONL outputs are local under the ignored server/logs directory. The live-provider report is benchmark-normal-1798216799659.json. See the [Windows benchmark instructions](../README.md#phase-531-timing-checks-on-windows).

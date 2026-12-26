@@ -81,7 +81,7 @@ try {
   assert.equal(teams.length, 2, 'Two seeded teams are required')
   assert.ok(teams[0].players.length >= 2 && teams[1].players.length >= 2, 'Two players per seeded team are required')
 
-  const match = await prisma.match.create({
+  await prisma.match.create({
     data: { id: matchId, teamAId: teams[0].id, teamBId: teams[1].id, status: 'live', currentCycle: 1, lastSeq: 0 },
   })
   matchCreated = true

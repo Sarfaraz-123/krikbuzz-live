@@ -54,8 +54,14 @@ export async function startServer({
   let commentaryPersistenceStarted = false
   let inningsSummaryStarted = false
 
+  function onSignal(signal) {
+    void shutdown(signal).catch((error) => logSafeError('Server shutdown failed', error))
+  }
+
   async function shutdown(signal) {
     if (shutdownPromise) return shutdownPromise
+    process.off('SIGINT', onSignal)
+    process.off('SIGTERM', onSignal)
     if (signal) console.log(`Received ${signal}; shutting down`)
     shutdownPromise = (async () => {
       let shutdownError
@@ -112,12 +118,8 @@ export async function startServer({
     // Simulator work can mutate PostgreSQL, so it must never begin until this
     // process owns its HTTP port. A failed bind exits through the cleanup path.
     if (installSignalHandlers) {
-      process.once('SIGINT', () => {
-        void shutdown('SIGINT').catch((error) => logSafeError('Server shutdown failed', error))
-      })
-      process.once('SIGTERM', () => {
-        void shutdown('SIGTERM').catch((error) => logSafeError('Server shutdown failed', error))
-      })
+      process.once('SIGINT', onSignal)
+      process.once('SIGTERM', onSignal)
     }
     commentaryPersistenceStarted = true
     await commentaryPersistenceService.start('demo')

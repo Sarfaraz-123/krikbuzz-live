@@ -36,6 +36,17 @@ function makeApp({
 }
 
 describe('match chat APIs', () => {
+  it('bounds message IDs and cursors to PostgreSQL integers before a message query', async () => {
+    const { app, prisma, adminToken } = makeApp()
+    for (const key of ['beforeId', 'afterId']) {
+      await request(app).get('/api/matches/demo/chat?' + key + '=2147483648').expect(400)
+    }
+    await request(app).patch('/api/matches/demo/chat/2147483648/moderation')
+      .set('Authorization', 'Bearer ' + adminToken).send({ action: 'approve' }).expect(400)
+    expect(prisma.message.findMany).not.toHaveBeenCalled()
+    expect(prisma.message.updateMany).not.toHaveBeenCalled()
+  })
+
   it('returns only approved public history in chronological order', async () => {
     const rows = [
       { id: 12, matchId: 'demo', text: 'third', moderationStatus: 'approved', createdAt: stamp, user: fan },

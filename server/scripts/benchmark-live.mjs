@@ -14,10 +14,10 @@ import { logSafeError } from '../src/logging.js'
 const [mode = 'normal', seconds = '600', clients = '50'] = process.argv.slice(2)
 const duration = Number(seconds) * 1000
 const count = Number(clients)
-if (!['simulator', 'recovery', 'normal'].includes(mode) ||
+if (!['simulator', 'recovery', 'normal', 'mixed'].includes(mode) ||
     !Number.isSafeInteger(duration) || duration < 10_000 ||
     !Number.isInteger(count) || count < 1 || count > 50) {
-  throw new Error('Expected simulator|recovery|normal, duration in seconds (>=10), and client count (1-50)')
+  throw new Error('Expected simulator|recovery|normal|mixed, duration in seconds (>=10), and client count (1-50)')
 }
 const path = `logs/benchmark-${mode}-${Date.now()}`
 process.env.DIAGNOSTICS_ENABLED = 'true'
@@ -40,6 +40,7 @@ function observe(port, since) {
   return new Promise((resolve, reject) => {
     const socket = new WebSocket(`ws://127.0.0.1:${port}/ws?matchId=demo&since=${since}`)
     const observer = { socket, receipts: [], errors: 0, synced: false }
+    if (mode === 'mixed') observer.controls = { chats: [], points: [], commentary: [], summaries: [] }
     observers.push(observer)
     const timer = setTimeout(() => reject(new Error('Synchronization failed')), 30_000)
     socket.on('error', (error) => { observer.errors++; reject(error) })
@@ -51,6 +52,13 @@ function observe(port, since) {
     socket.on('message', (raw) => {
       const ns = monotonicNs()
       const event = JSON.parse(raw)
+      if (observer.controls) {
+        const controls = observer.controls
+        if (event.type === 'chat_message') controls.chats.push(event.message.moderationStatus)
+        if (event.type === 'leaderboard_update') controls.points.push(event.leaderboard[0]?.points)
+        if (event.type === 'commentary_update') controls.commentary.push(event.seq)
+        if (event.type === 'innings_summary') controls.summaries.push([event.cycle, event.innings])
+      }
       if (event.type === 'sync_complete') {
         clearTimeout(timer)
         observer.synced = true
@@ -158,6 +166,9 @@ function analyze(lines, rows, since, head, samples, pool, started, ended) {
 }
 
 async function benchmark() {
+  const mixed = mode === 'mixed' ? await import('./day5-workload.mjs') : null
+  mixed?.assertFixture()
+  const live = mode === 'normal' || mixed !== null
   const noop = async () => {}
   const disabled = { start: noop, stop: noop }
   const db = getPrismaClient()
@@ -168,7 +179,7 @@ async function benchmark() {
     host: '127.0.0.1', installSignalHandlers: false, simulatorStarter: async () => false,
     commentaryPersistenceService: disabled, inningsSummaryWorker: disabled,
   })
-  let probe, sampling, timer, probing
+  let probe, sampling, timer, probing, workload
   const samples = []
   const pool = { total: 0, idle: 0, waiting: 0 }
   const recovery = mode !== 'simulator'
@@ -179,6 +190,7 @@ async function benchmark() {
       await Promise.all(Array.from({ length: Math.min(5, count - i) }, () => observe(app.server.address().port, since)))
     }
     if ((await readHead()).lastSeq !== since) throw new Error('Another simulator is active')
+    workload = await mixed?.prepareWorkload(app, db)
     console.log({ mode, count, since, path })
     sampling = setInterval(() => {
       const stats = readPoolStats()
@@ -207,7 +219,7 @@ async function benchmark() {
       await inningsSummaryService.start()
     }
     const started = monotonicNs()
-    const options = mode === 'normal' ? {} : { enqueueCommentary: noop, enqueueSummary: noop }
+    const options = live ? { deliveryPicker: mixed?.deliveryPicker } : { enqueueCommentary: noop, enqueueSummary: noop }
     if (!await startSimulator('demo', options)) throw new Error('Simulator already started')
     await wait(Math.max(0, duration - elapsed(monotonicNs(), started)))
     await stopSimulator()
@@ -220,8 +232,10 @@ async function benchmark() {
       where: { matchId: 'demo', seq: { gt: since, lte: head.lastSeq } }, orderBy: { seq: 'asc' },
       select: { seq: true, cycle: true, createdAt: true, inningsRuns: true, inningsWickets: true, legalBalls: true },
     })
-    if (mode === 'normal') {
+    workload?.stop()
+    if (live) {
       await commentaryQueue.flush()
+      await commentaryPersistence.waitForIdle()
       await inningsSummaryService.waitForIdle()
     }
     // Check a reconnect from a deliberately older cursor, separately from
@@ -249,6 +263,10 @@ async function benchmark() {
     const result = analyze(lines, rows, since, head, samples, pool, started, ended)
     result.replay = { count: replay.length, ordered: replay.length === head.lastSeq - replaySince &&
       replay.every((seq, i) => seq === replaySince + i + 1) }
+    if (workload) {
+      result.mixed = await workload.finish(head.lastSeq, observers)
+      if (result.commentaryWrites.n !== rows.length) throw new Error('Incomplete commentary write timing samples')
+    }
     await writeFile(path + '.json', JSON.stringify(result, null, 2))
     console.log(JSON.stringify(result))
     if (!result.replay.ordered || !rows.length || head.lastSeq - since !== rows.length || result.acknowledged !== rows.length ||
@@ -257,6 +275,7 @@ async function benchmark() {
         result.unsuccessfulTicks || result.startViolations.length || result.firstAttemptToReceiptMs.violations ||
         (head.status === 'live' && result.tailMs > 3000)) process.exitCode = 1
   } finally {
+    workload?.stop()
     clearInterval(timer)
     clearInterval(sampling)
     await stopSimulator()
@@ -272,10 +291,23 @@ async function benchmark() {
     }
     await app.shutdown()
     await flushDiagnosticLog()
+    if (workload) {
+      global.gc?.()
+      const clients = app.websocketHub.getClientCount('demo')
+      const resources = process.getActiveResourcesInfo()
+      const timers = resources.filter((name) => name === 'Timeout').length
+      const { heapUsed, rss } = process.memoryUsage()
+      console.log('After shutdown', { clients, timers, heapMiB: Math.round(heapUsed / 1048576), rssMiB: Math.round(rss / 1048576) })
+      if (clients || timers) process.exitCode = 1
+    }
   }
 }
 
 benchmark().catch((error) => {
   logSafeError('Benchmark failed', error)
+  if (mode === 'mixed') {
+    const location = error.stack?.match(/(?:day5-workload|benchmark-live)\.mjs:\d+:\d+/)?.[0]
+    if (location) console.error('Verification location', location)
+  }
   process.exitCode = 1
 })

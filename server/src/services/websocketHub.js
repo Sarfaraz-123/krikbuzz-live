@@ -4,6 +4,7 @@ import { getPrismaClient } from '../db/client.js'
 import { serializeBallEvent } from './ballEvent.js'
 import { subscribeToBalls, subscribeToMatchEvents } from './ballBus.js'
 import { parseSequence } from './sequence.js'
+import { browserOrigins, permitsOrigin } from '../middleware/origins.js'
 import { logDiagnostic, monotonicNow, monotonicNs, safeErrorCategory } from '../diagnostics.js'
 
 const MATCH_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/
@@ -30,7 +31,7 @@ function controlEventKey(event) {
 function rejectUpgrade(socket, status, message) {
   if (socket.destroyed) return
   const body = JSON.stringify({ error: message })
-  const statusText = status === 400 ? 'Bad Request' : status === 404 ? 'Not Found' : 'Service Unavailable'
+  const statusText = { 400: 'Bad Request', 403: 'Forbidden', 404: 'Not Found', 503: 'Service Unavailable' }[status]
   socket.end(
     `HTTP/1.1 ${status} ${statusText}\r\n` +
     'Connection: close\r\n' +
@@ -101,6 +102,7 @@ export function createWebSocketHub({
   sendFrame = (client, payload, callback) => client.send(payload, callback),
 } = {}) {
   if (!server) throw new TypeError('An existing HTTP server is required')
+  const origins = browserOrigins()
 
   const wss = new WebSocketServer({ noServer: true, perMessageDeflate: false, maxPayload: 4 * 1024 })
   const clientsByMatch = new Map()
@@ -313,7 +315,7 @@ export function createWebSocketHub({
       return
     }
     let recipients = 0
-    for (const state of [...clients]) {
+    for (const state of clients) {
       if (state.phase === 'live') {
         if (event.seq <= state.lastSentSeq) continue
         if (event.seq !== state.lastSentSeq + 1) {
@@ -351,7 +353,7 @@ export function createWebSocketHub({
       const clients = clientsByMatch.get(event.matchId)
       if (!clients?.size) return
       const payload = JSON.stringify(event)
-      for (const state of [...clients]) sendFrameToClient(state, payload)
+      for (const state of clients) sendFrameToClient(state, payload)
       return
     }
     if (event.type === 'innings_summary' && !validInningsSummary(event)) return
@@ -366,7 +368,7 @@ export function createWebSocketHub({
       logSafeError('WebSocket match event serialization failed', error)
       return
     }
-    for (const state of [...clients]) {
+    for (const state of clients) {
       if (state.phase === 'live') sendFrameToClient(state, payload)
       else if (state.phase === 'syncing' && !state.closed) {
         if (event.type === 'chat_message') {
@@ -663,6 +665,10 @@ export function createWebSocketHub({
   }
 
   function onUpgrade(request, socket, head) {
+    if (!permitsOrigin(origins, request.headers.origin)) {
+      rejectUpgrade(socket, 403, 'Origin not allowed')
+      return
+    }
     const subscription = parseSubscription(request.url ?? '')
     if (subscription.error) {
       rejectUpgrade(socket, subscription.error.status, subscription.error.message)

@@ -26,7 +26,8 @@ try {
       if (settled) return
       settled = true
       clearTimeout(timeout)
-      error ? reject(error) : resolve(value)
+      if (error) reject(error)
+      else resolve(value)
     }
     const verifyIfReady = async (seq) => {
       if (!liveBalls.has(seq) || !updates.has(seq) || settled) return

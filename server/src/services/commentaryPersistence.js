@@ -242,6 +242,12 @@ export function createCommentaryPersistence({
     return 0
   }
 
+  // The generator can finish while its subscriber still has queued writes.
+  // Each write's finally handler starts the next item before it resolves.
+  async function waitForIdle() {
+    while (inFlightWrites.size) await Promise.allSettled(inFlightWrites)
+  }
+
   async function stop() {
     stopped = true
     unsubscribe?.()
@@ -249,16 +255,10 @@ export function createCommentaryPersistence({
     if (recoveryTimer !== null) clearTimeout(recoveryTimer)
     recoveryTimer = null
     if (recovering) await Promise.allSettled([recovering])
-    while (pendingResults.length > 0 || inFlightWrites.size > 0) {
-      if (inFlightWrites.size > 0) await Promise.allSettled(inFlightWrites)
-      else {
-        const result = pendingResults.shift()
-        if (result) await persist(result).catch((error) => logSafeError('Commentary persistence failed during shutdown', error))
-      }
-    }
+    await waitForIdle()
   }
 
-  return { start, stop, recoverPending, persist, get inFlightCount() { return inFlightWrites.size } }
+  return { start, stop, waitForIdle, recoverPending, persist, get inFlightCount() { return inFlightWrites.size } }
 }
 
 export const commentaryPersistence = createCommentaryPersistence({ prismaProvider: getPrismaClient })

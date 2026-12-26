@@ -143,14 +143,16 @@ describe('commentary persistence', () => {
     await persistence.start('demo')
     listener(result({ seq: 12 }))
     listener(result({ seq: 13 }))
+    const idle = persistence.waitForIdle()
     await Promise.resolve()
     expect(calls).toEqual([12])
     expect(maximumActive).toBe(1)
     releaseFirst()
-    await new Promise((resolve) => setImmediate(resolve))
-    await persistence.stop()
+    await idle
     expect(calls).toEqual([12, 13])
+    expect(persistence.inFlightCount).toBe(0)
     expect(maximumActive).toBe(1)
+    await persistence.stop()
   })
 
   it('does not persist malformed or mismatched results', async () => {

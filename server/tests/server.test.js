@@ -26,6 +26,31 @@ function makeServerFactory(onCreate = () => {}) {
 }
 
 describe('HTTP server lifecycle', () => {
+  it('releases signal listeners on repeated server shutdown', async () => {
+    process.env.JWT_SECRET = 'test-only-server-lifecycle'
+    const signals = ['SIGINT', 'SIGTERM']
+    const counts = () => signals.map((signal) => process.listenerCount(signal))
+    const baseline = counts()
+    const noop = async () => {}
+    for (let run = 0; run < 2; run++) {
+      const app = await startServer({
+        port: 0, host: '127.0.0.1', prismaProvider: () => ({ $connect: noop }),
+        simulatorStarter: async () => false, disconnect: noop,
+        commentaryPersistenceService: { start: noop, stop: noop },
+        inningsSummaryWorker: { start: noop, stop: noop },
+      })
+      await app.shutdown()
+      expect(counts()).toEqual(baseline)
+    }
+  })
+
+  it('stops before accessing the database when JWT_SECRET is absent', async () => {
+    delete process.env.JWT_SECRET
+    const prismaProvider = vi.fn()
+    await expect(startServer({ prismaProvider })).rejects.toThrow(/JWT_SECRET/)
+    expect(prismaProvider).not.toHaveBeenCalled()
+  })
+
   it('starts the simulator only after the HTTP port is listening and drains it before Prisma disconnect', async () => {
     process.env.JWT_SECRET = 'test-secret-long-enough-for-server-tests'
     const calls = []

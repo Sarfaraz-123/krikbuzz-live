@@ -12,21 +12,21 @@ import { createChatRateLimiter } from '../services/chatRateLimit.js'
 import { createChatModerator } from '../services/chatModeration.js'
 import { createAskMatchService, createAskRateLimiter, MAX_QUESTION_LENGTH } from '../services/askMatch.js'
 
-const teamSelection = { id: true, name: true, code: true }
 const predictionSchema = z.object({
   innings: z.number().int().min(1).max(2),
   over: z.number().int().min(1).max(20),
   bucket: z.enum(['0-5', '6-10', '11+']),
 }).strict()
 const chatMessageSchema = z.object({ text: z.string().trim().min(1).max(500) }).strict()
+const MAX_MESSAGE_ID = 2_147_483_647
 const moderationSchema = z.object({ action: z.enum(['approve', 'reject']) }).strict()
 const askQuestionSchema = z.object({ question: z.string().trim().min(3).max(MAX_QUESTION_LENGTH) }).strict()
 
 function parseChatPage(query) {
   const parsed = z.object({
     limit: z.coerce.number().int().min(1).max(100).default(50),
-    beforeId: z.coerce.number().int().positive().optional(),
-    afterId: z.coerce.number().int().min(0).optional(),
+    beforeId: z.coerce.number().int().positive().max(MAX_MESSAGE_ID).optional(),
+    afterId: z.coerce.number().int().min(0).max(MAX_MESSAGE_ID).optional(),
   }).strict().safeParse(query)
   if (!parsed.success || (parsed.data.beforeId !== undefined && parsed.data.afterId !== undefined)) {
     throw new HttpError(400, 'Chat pagination requires a valid limit and at most one positive message cursor')
@@ -48,17 +48,8 @@ function serializeChatMessage(row) {
 function parseMessageId(value) {
   if (!/^[1-9]\d*$/.test(value)) throw new HttpError(400, 'Message ID must be a positive integer')
   const id = Number(value)
-  if (!Number.isSafeInteger(id)) throw new HttpError(400, 'Message ID must be a positive integer')
+  if (id > MAX_MESSAGE_ID) throw new HttpError(400, 'Message ID is outside the supported range')
   return id
-}
-
-function readSnapshot(prismaProvider, callback, { operation, requestId, matchId = null }) {
-  return runMeasuredTransaction(prismaProvider(), callback, {
-    operation,
-    requestId,
-    matchId,
-    options: { isolationLevel: 'RepeatableRead' },
-  })
 }
 
 function oversFromLegalBalls(legalBalls) {

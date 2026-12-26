@@ -7,10 +7,47 @@ import { createApp } from '../src/app.js'
 const secret = 'day-one-test-secret-with-more-than-32-characters'
 
 afterEach(() => {
+  vi.unstubAllEnvs()
   vi.restoreAllMocks()
 })
 
 describe('required API contract', () => {
+  it.each([
+    ['{"password":"private-fixture"', 400],
+    [JSON.stringify({ password: 'private-fixture'.repeat(3000) }), 413],
+  ])('rejects invalid JSON bodies with a client error (case %#)', async (body, status) => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const response = await request(createApp()).post('/api/auth/login').type('json').send(body)
+    expect(response.status).toBe(status)
+    expect(response.text).not.toContain('private-fixture')
+    expect(JSON.stringify(log.mock.calls)).not.toContain('private-fixture')
+  })
+
+  it('returns a sanitized error if the database is unavailable', async () => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const app = createApp({ prismaProvider: () => { throw new Error('private-fixture') } })
+    const response = await request(app).get('/api/matches/demo')
+    expect(response.status).toBe(500)
+    expect(response.body).toEqual({ error: 'Internal server error' })
+    expect(JSON.stringify(log.mock.calls)).not.toContain('private-fixture')
+  })
+
+  it('restricts browser requests and preflight to configured exact origins', async () => {
+    const origin = 'https://fans.example.test'
+    vi.stubEnv('BROWSER_ORIGINS', origin + ', http://localhost:5173')
+    const app = createApp()
+    await request(app).get('/api/health').expect(200)
+    await request(app).options('/api/matches/demo/chat').set('Origin', origin)
+      .set('Access-Control-Request-Method', 'POST').expect('Access-Control-Allow-Origin', origin).expect(204)
+    await request(app).get('/api/health').set('Origin', origin + '.invalid').expect(403)
+    await request(app).get('/api/health').set('Origin', 'null').expect(403)
+  })
+
+  it('rejects invalid origin policy at startup', () => {
+    vi.stubEnv('BROWSER_ORIGINS', 'https://example.test/path')
+    expect(() => createApp()).toThrow(/BROWSER_ORIGINS/)
+  })
+
   it('returns the exact health JSON', async () => {
     const response = await request(createApp()).get('/api/health')
     expect(response.status).toBe(200)

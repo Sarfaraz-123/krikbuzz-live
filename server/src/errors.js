@@ -15,6 +15,12 @@ export const asyncHandler = (handler) => (req, res, next) => {
 }
 
 export function errorHandler(error, req, res, _next) {
+  // Express parser errors can contain the entire request body.
+  if (error.type === 'entity.parse.failed') return res.status(400).json({ error: 'Invalid JSON body' })
+  if (error.type === 'entity.too.large') return res.status(413).json({ error: 'Request body too large' })
+  if (error.type === 'charset.unsupported' || error.type === 'encoding.unsupported') {
+    return res.status(415).json({ error: 'Unsupported request encoding' })
+  }
   if (error instanceof HttpError) {
     const body = { error: error.message }
     if (error.details) body.details = error.details

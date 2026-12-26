@@ -21,7 +21,7 @@ The hackathon brief asks for a mobile-first cricket experience that fans can kee
 | Status | What is present |
 | --- | --- |
 | Implemented | Backend health, auth, match reads, scorecards, predictions, leaderboard, and moderated match chat; per-user chat rate limiting; same-server WebSocket broadcasting and ordered delivery replay; persisted match results and automatic cycle transition; API-backed match listing and detail; sequence-aware score, scorecard, delivery, and chat synchronization; reconnect recovery; responsive Midnight Teal UI with compact traditional scorecard tables and innings/cycle summaries. |
-| Automated checks | 193 backend tests across 19 files and 100 frontend tests across 7 files passed on Windows. Most backend tests mock Prisma. The client built successfully. Windows blocked the Oxlint 1.99 native binding. Oxlint 1.98 passed with the same client configuration. |
+| Automated checks | On 26 December 2026, all 202 backend tests across 19 files and 100 frontend tests across 7 files passed on Windows. The production client built successfully. Locked Oxlint 1.99 passed for the client and server with warnings treated as errors. |
 | Day 3 / Phase 3.8 | Prediction, leaderboard, fan chat, shared JWT session handling, and admin moderation integration are implemented. Automated suites and controlled live-database verifications pass; temporary prediction verification covers two innings and a new cycle. Browser-level cross-panel session and viewport checks remain outstanding. |
 | Day 4 / Phase 4.1 | Reusable free-only Groq/OpenRouter/Gemini AI service, provider configuration, sanitized catalog verification, bounded retries/cooldowns, and focused tests are implemented. |
 | Day 4 / Phase 4.2 | Non-blocking, bounded per-delivery commentary generation is wired after commit and score broadcast. Groq is primary, OpenRouter is fallback, and unsafe or failed generations use deterministic stored-data commentary. |
@@ -31,6 +31,7 @@ The hackathon brief asks for a mobile-first cricket experience that fans can kee
 | Day 4 / Phase 4.9 | Completed innings enqueue an asynchronous, idempotent summary job. Summaries persist exactly three grounded highlights per match/cycle/innings, replay through an independent `innings_summary` WebSocket event, and render in the Commentary feed with AI or data-based fallback attribution. |
 | Day 4 / Phase 4.10 | Final automated regression, schema validation, lint and production build are run with mocked AI providers. Live provider checks are not repeated; persistence migration status and any real-database verification are reported separately. |
 | Phase 5.3.1 | **Strict timing targets missed.** In [ten minutes with 50 local clients](docs/phase-5.3.1.md), all 14,450 receipts arrived in order. Three of 286 active intervals exceeded three seconds. Four of 289 deliveries took over one second to reach clients. |
+| Day 5 / Phases 5.4–5.8 | [Local mixed load and restart results](#day-5-mixed-load-and-restart-checks) use an isolated database and delayed provider failures. Final performance acceptance requires a deployed run. |
 | Phase 2.6 status | Remains open. Sustained cadence, public-network latency and browser checks across all requested viewports still need verification. |
 | Fixtures | Contract-shaped examples remain under `client/src/data/fixtures.js` for tests. The normal app does not fall back to fixtures when the backend is unavailable. |
 | Manual checks reported by the project owner | Before this UI pass, live score/scorecard updates, innings transition, chase metrics, match result, automatic cycle restart, WebSocket reconnect, missed-delivery replay, outage recovery, and mobile responsiveness were reported working locally. |
@@ -284,6 +285,7 @@ Copy the root `.env.example` to `server/.env` only if `server/.env` does not alr
 | `SUPABASE_CA_CERT_PATH` | Yes for verified Supabase TLS | Path relative to the server working directory for the root CA certificate downloaded from Supabase Database Settings → SSL Configuration. Keep the certificate in ignored `server/certs/`. |
 | `JWT_SECRET` | Yes | Secret used to sign and verify auth tokens. Choose a long random value and keep it out of Git. |
 | `PORT` | No | HTTP server port; defaults to `3000`. |
+| `BROWSER_ORIGINS` | Optional locally | Comma-separated, exact browser origins allowed for HTTP and WebSocket upgrades. Include the scheme and any non-default port. Omit paths and trailing slashes. Configure this before exposing the demo to the public. |
 | `DELIVERY_INTERVAL_MS` | No | Elapsed-time-aware target between simulator tick starts, including database transaction work. Defaults to `2000` ms; accepted range is `500`–`3000` ms. Database/network failures can still exceed the target and are reported by diagnostics. |
 | `MATCH_INTERVAL_MS` | No | Minimum completed-match pause before the next `demo` cycle, in milliseconds. Defaults to `10000` with an accepted range of `500`–`10000`. |
 | `DIAGNOSTICS_ENABLED` | No | Set to `true` for structured request, database, simulator, pool, and WebSocket timing logs. Disabled by default. |
@@ -629,6 +631,44 @@ The utility is tested with controlled sockets and timers. A future cursor is rej
 
 ## Testing
 
+### Day 5 mixed load and restart checks
+
+**26 December 2026 · Windows · local verification only.** The measured window lasted 99.01 seconds after restart. The backend, clients and TLS-verified PostgreSQL ran on one machine. There were no external AI calls. The 12 setup deliveries and the planned process restart precede the measured window.
+
+| Phase | Result | Evidence |
+| --- | --- | --- |
+| 5.4 Concurrent load | PASS locally | 42 persisted deliveries, 2,100 matching receipts across 50 continuous sockets and 701 successful HTTP requests during load. All 50 clients also received three approved chats, three leaderboard updates, four summaries and commentary for every stored ball. |
+| 5.5 Latency | PASS locally | The active intervals and end-to-end receipts stayed within the local thresholds. Deployed acceptance is pending. |
+| 5.6 Recovery | PASS locally | The restarted backend resumed at sequence 13 with the first innings saved at 4/10 after 12 legal balls. Workers recovered all 12 missing lines and one summary. No gaps, duplicates, order errors, score mismatches or socket errors occurred. |
+| 5.7 Security and errors | PARTIAL | Authorization, request bounds, moderation, rate limits, origin checks and failure handling passed regression tests. The private JWT secret and deployment origin list were unset. |
+| 5.8 Resources and regression | PASS locally | All 55 sockets detached, including the reconnect and replay clients. Shutdown left zero active timers and zero test database sessions. All 302 tests, lint, production build and Prisma validation passed. Supabase reported all four migrations current. |
+
+| Timing (ms) | Samples | Min | Mean | P95 | Max | Violations |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Active commit interval | 39 | 1,961.31 | 2,007.10 | 2,050.42 | 2,068.43 | 0 over 3,000 |
+| Generation to commit acknowledgement | 42 | 5.81 | 25.91 | 56.29 | 77.18 | 0 over 1,000 |
+| Commit acknowledgement to receipt | 2,100 | 3.28 | 13.60 | 24.94 | 51.86 | 0 over 1,000 |
+| Generation to receipt | 2,100 | 13.71 | 39.51 | 78.54 | 101.52 | 0 over 1,000 |
+
+The two cycle gaps measured 10,092.91 and 10,078.06 ms, each including 10,000 ms of intentional waiting. No other interval exceeded three seconds. There were zero transaction failures or retries.
+
+- **Concurrent work.** The HTTP count includes 689 reads, three predictions, three chat submissions, three admin approvals and three Ask requests. An additional 6 requests covered setup and final checks. The three predictions settled for 30 points. Scoring published 39 deliveries while a provider stub was busy and 3 while an Ask response was outstanding. All 42 new commentary lines used fallback by design. The earlier [live-provider fallback rate](docs/phase-5.3.1.md) was 87.54%.
+- **Replay.** The frontend connection replayed 11–13 across restart, 23–25 across a cycle and 35–37 across innings. A separate dropped connection prompted exactly one automatic reconnect. A final independent replay delivered the last ten balls in order.
+- **Resources.** Sampled peaks were 2/32 queued AI requests, 4/100 outstanding commentary deliveries and 1/48 summary jobs. Queues drained without overflow. The application pool reached 10 sessions. Scoring checkout peaked at 0.75 ms. The benchmark also used an independent database probe. Combined server and client heap usage went from 34 MiB to a sampled peak of 54 MiB and 33 MiB after shutdown and garbage collection. Resident memory went from 121 to 138 to 129 MiB. A separate mock-database check synchronized and detached ten groups of 50 sockets. Post-collection heap measured 10.54 MiB after the first group and 10.68 MiB after the last. These short checks cannot establish long-term memory stability.
+- **Security.** Regression tests cover role checks, expired tokens, chat and Ask limits, moderation failures, rejected WebSocket subscriptions, database errors and provider failures. Invalid JSON now returns 400 and oversized bodies return 413. Chat IDs are bounded to the database integer range. HTTP and WebSocket requests share an optional origin list. Shutdown now removes the process signal handlers. Scans found no configured credentials in project files or the client build.
+- **Deployment gate.** A separate read-only sample of 30 warm Supabase queries averaged 208.64 ms with P95 254.35 ms and maximum 304.83 ms. This measures query round trips only. The previous Supabase run missed three cadence and four latency targets. Verify both limits on the deployed host with the real network, browser rendering and provider behavior. Set a private JWT secret, configure trusted browser origins and review proxy and authentication throttling before public exposure.
+
+#### Reproduce the local run
+
+Run `npm.cmd run verify:day5` from `server` with Node.js 22 and a **local PostgreSQL test cluster** listening on `127.0.0.1`. Set `DAY5_PG_PORT`, `DAY5_PG_USER`, `DAY5_PG_PASSWORD` and `DAY5_PG_CA` privately in the shell. The test role needs permission to create a database. The CA file must verify the loopback server certificate. Keep the machine awake for the full run.
+
+The launcher creates a uniquely named local database, applies the repository SQL there and seeds a fresh `demo`. It leaves that test database in place. Each run uses temporary accounts and a process-only JWT secret. It ignores the private server environment file and makes no provider requests. The regular `benchmark:live` commands below **do write to the configured database**.
+
+1. A first backend process runs a two-over innings with commentary and summary workers paused. A client disconnects at delivery 10. The process stops after persisting delivery 12.
+2. A second backend process checks the saved score and pending rows. It runs the existing live benchmark with 50 continuous observers, plus one client running the frontend `MatchConnection` code. Scripted deliveries force transitions at the normal two-second target and ten-second match pause.
+3. The test sends concurrent HTTP requests once per second, submits predictions, asks score questions, checks that unmoderated messages stay private and approves them through the admin endpoint. A delayed provider stub fails after 2.4 seconds. The real AI queues, deterministic fallback, persistence, WebSocket broadcasts and recovery workers remain active.
+4. The test checks ordered replay after interruptions, settlement and rankings, control frames on every continuous connection, queue drainage, socket cleanup, active timers and PostgreSQL sessions. Files under `server/logs` contain local diagnostics. Keep them out of Git.
+
 ### Phase 5.3.1 timing checks on Windows
 
 **Strict performance acceptance remains open.** The ten-minute run with live providers persisted 289 deliveries without transaction failures. All 50 loopback clients received each delivery once and in order. The two planned ten-second pauses are reported separately in the [benchmark report](docs/phase-5.3.1.md).
@@ -812,7 +852,8 @@ socket.onmessage = ({ data }) => {
 - Passwords use Argon2id; JWTs are verified on the server, and the server assigns new users the `fan` role. Admin privileges come from the seed configuration.
 - Request bodies are validated with Zod. Error logging omits full error messages to reduce the chance of printing credentials.
 - Chat sending is fan-authenticated and rate limited. Gemini moderation runs before message persistence: safe content is approved automatically, abusive content returns `422`, and uncertain/provider-failure cases remain pending. The model receives only the candidate message text. Admin review stays available for pending messages. Live Gemini moderation was verified with the configured key and `gemini-helium`.
-- Express CORS currently uses its default permissive configuration. Restrict allowed origins before exposing a production deployment.
+- Set `BROWSER_ORIGINS` to the trusted frontend origins, including the public same-origin URL if applicable. When configured, HTTP requests, preflight and WebSocket upgrades with other origins receive HTTP 403 before any database lookup. Invalid configuration fails at startup. A blank setting preserves permissive development behavior. Requests without an Origin header still use the normal authentication and authorization checks.
+- Chat and Ask the Match apply process-local limits. Login and signup have no dedicated throttle. Check edge throttling and the effective client IP behind the deployment proxy before public use.
 - Keep provider keys in `server/.env`; never expose them through a `VITE_` variable or browser bundle. Gemini is used only for chat moderation. Commentary, Ask the Match and innings summaries use server-side Groq with OpenRouter free fallback, while every generated answer/highlight is restricted to server-calculated persisted facts.
 
 ## Known limitations and setup dependencies
@@ -832,15 +873,15 @@ socket.onmessage = ({ data }) => {
 - The owner-reported manual checks cover live scores, scorecards, reconnect replay, innings transition, completed match result, cycle restart, outage recovery, and responsive layout. This Phase 3.8 run did not perform browser verification at the listed viewport widths; no new browser pass is claimed here.
 - The prior concurrent REST failures were followed by instrumented P2028 transaction-acquisition failures. Single-statement read paths and shorter simulator transactions were implemented; the latest 375-request local run had no failures. This does not establish long-run or deployed stability.
 - A previous run recorded a 5,601 ms gap with `P2028` followed by `ENETUNREACH`. Phase 5.3.1 had no failed transactions in the live-provider run, but three active intervals still exceeded three seconds.
-- The WebSocket route is public and does not authenticate clients or restrict `Origin`; add deployment policy before exposing it beyond the demo.
-- Commentary persistence and live updates are implemented. Restart recovery scans unfinished stored deliveries in bounded pages to a fixed high-water mark; it can take longer than simulator startup to drain a large backlog. AI provider failures, 429 cooldowns, timeouts, malformed output and queue overflow use deterministic stored-data fallback lines, which are persisted and broadcast like AI lines. Ask the Match supports only fact categories backed by stored data; free-form explanations and detailed dismissal types are unavailable. Automatic chat moderation depends on a valid server-side Gemini key, network access, and available provider quota; without them, messages are queued privately for admin review. A controlled one-item summary recovery-worker check against PostgreSQL persisted three deterministic highlights with zero provider calls; a full application restart was not performed for this check. Automated mocked recovery/failure tests also pass.
+- The WebSocket score stream remains public. The optional browser origin check does not authenticate clients.
+- Restart recovery scans unfinished stored deliveries in bounded pages and can take longer than simulator startup. Provider failures, cooldowns, timeouts, invalid output and queue overflow trigger deterministic fallback. Ask the Match supports only fact categories backed by stored data. The mixed test verifies recovery of unfinished commentary and innings summaries across a backend process restart.
 - The simulator is in-process. There is no distributed leader election or multi-instance coordination; run one backend instance for the demo.
 - The local REST load passed. Phase 5.3.1 preserved delivery order and completeness across 50 local clients. Generation-to-receipt P95 was 580.43 ms, but four deliveries exceeded the one-second limit. Production availability remains unverified.
 
 ## Upcoming development roadmap
 
 1. Browser-check the current layouts and lifecycle timeline at 320, 360, 390, 430, 768, 1024, 1280, and 1440px; repeat simulator transition cadence checks over a longer run.
-2. Add durable database integration tests and repeat multi-client realtime/load checks in the deployment environment.
+2. Repeat mixed load and reconnect checks with the deployed database, browser clients and public network before accepting the timing targets.
 
 ## Phase 2.6 manual end-to-end checklist
 
@@ -855,4 +896,4 @@ socket.onmessage = ({ data }) => {
 9. Compare visible match and scorecard values with the REST response and confirm no status says connected before `sync_complete`.
 10. After a cycle changes, confirm the feed order is the new cycle’s first delivery, the new-cycle separator, the previous cycle’s persisted result (both final scores and overs), then the previous final delivery. Confirm that prior-cycle balls do not appear in the new current-over strip.
 
-Automated checks cover lifecycle summaries, transaction retry recovery and API deadlines. The owner reports that match-result and automatic restart behavior passed manual tests. Phase 2.6 remains open because the latest local run missed both strict timing limits and verification across all requested browser widths and deployed networks remains outstanding.
+Automated checks cover lifecycle summaries, transaction retry recovery and API deadlines. The owner reports that match-result and automatic restart behavior passed manual tests. Phase 2.6 remains open. The Phase 5.3.1 Supabase run missed both timing limits, and verification across all requested browser widths and deployed networks remains outstanding.

@@ -5,11 +5,20 @@ import { errorHandler, HttpError } from './errors.js'
 import { diagnosticsMiddleware } from './diagnostics.js'
 import { createAuthRouter } from './routes/auth.js'
 import { createMatchRouter } from './routes/matches.js'
+import { browserOrigins, permitsOrigin } from './middleware/origins.js'
 
 export function createApp({ prismaProvider = getPrismaClient, simulatorStarter, matchEventPublisher, chatRateLimiter, chatModerator, matchAsker, askRateLimiter } = {}) {
   const app = express()
   app.disable('x-powered-by')
-  app.use(cors())
+  const origins = browserOrigins()
+  if (origins) {
+    app.use((req, res, next) => {
+      res.vary('Origin')
+      if (!permitsOrigin(origins, req.headers.origin)) return res.status(403).json({ error: 'Origin not allowed' })
+      next()
+    })
+  }
+  app.use(cors(origins ? { origin: true } : {}))
   app.use(express.json({ limit: '32kb' }))
   app.use(diagnosticsMiddleware)
 

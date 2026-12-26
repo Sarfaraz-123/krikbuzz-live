@@ -401,7 +401,7 @@ export function createCommentaryQueue({
     flushRequested = true
     pump()
     while (pending.length > 0 || active.size > 0) {
-      if (active.size > 0) await Promise.all([...active])
+      if (active.size > 0) await Promise.all(active)
       else pump()
     }
     flushRequested = false

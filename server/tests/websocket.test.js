@@ -185,9 +185,9 @@ async function startHarness({
   return harness
 }
 
-function rejectedStatus(url) {
+function rejectedStatus(url, options) {
   return new Promise((resolve, reject) => {
-    const socket = new WebSocket(url)
+    const socket = new WebSocket(url, options)
     socket.on('error', () => {})
     socket.once('unexpected-response', (_request, response) => {
       const status = response.statusCode
@@ -877,6 +877,25 @@ describe('WebSocket replay and live delivery hub', () => {
   it('allows importing the server entrypoint without starting a listener or simulator', async () => {
     const serverEntry = await import('../src/server.js')
     expect(typeof serverEntry.startServer).toBe('function')
+  })
+
+  it('checks configured browser origins before the WebSocket database lookup', async () => {
+    const origin = 'https://fans.example.test'
+    vi.stubEnv('BROWSER_ORIGINS', origin)
+    try {
+      const lookup = vi.fn(async () => ({ id: 'demo', lastSeq: 0 }))
+      const { url } = await startHarness({ preflightLookup: lookup })
+      const path = url + '/ws?matchId=demo&since=0'
+      expect(await rejectedStatus(path, { origin: 'https://unrelated.example.test' })).toBe(403)
+      expect(lookup).not.toHaveBeenCalled()
+      const socket = new WebSocket(path, { origin })
+      startMessageQueue(socket)
+      await collectUntilSync(socket)
+      socket.close()
+      expect(lookup).toHaveBeenCalledOnce()
+    } finally {
+      vi.unstubAllEnvs()
+    }
   })
 })
 

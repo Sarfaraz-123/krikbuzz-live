@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { CHAT_MODERATION_SERVER_TIMEOUT_MS, CHAT_MODERATION_TIMEOUT_MS, DEFAULT_CHAT_MODERATION_MODEL, createChatModerator } from '../src/services/chatModeration.js'
+import { CHAT_MODERATION_SERVER_TIMEOUT_MS, DEFAULT_CHAT_MODERATION_MODEL, createChatModerator } from '../src/services/chatModeration.js'
 
 function fakeClient(response) {
   const generateContent = vi.fn().mockResolvedValue(response)

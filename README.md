@@ -21,7 +21,7 @@ The hackathon brief asks for a mobile-first cricket experience that fans can kee
 | Status | What is present |
 | --- | --- |
 | Implemented | Backend health, auth, match reads, scorecards, predictions, leaderboard, and moderated match chat; per-user chat rate limiting; same-server WebSocket broadcasting and ordered delivery replay; persisted match results and automatic cycle transition; API-backed match listing and detail; sequence-aware score, scorecard, delivery, and chat synchronization; reconnect recovery; responsive Midnight Teal UI with compact traditional scorecard tables and innings/cycle summaries. |
-| Automated checks | On 26 December 2026, all 202 backend tests across 19 files and 100 frontend tests across 7 files passed on Windows. The production client built successfully. Locked Oxlint 1.99 passed for the client and server with warnings treated as errors. |
+| Automated checks | Phase 5.9 on 26 December 2026 passed all 215 backend tests across 20 files and 100 frontend tests across 7 files on Windows. Both same-origin and split HTTPS/WSS client builds passed. Locked Oxlint 1.99 passed for the client and server with warnings treated as errors. |
 | Day 3 / Phase 3.8 | Prediction, leaderboard, fan chat, shared JWT session handling, and admin moderation integration are implemented. Automated suites and controlled live-database verifications pass; temporary prediction verification covers two innings and a new cycle. Browser-level cross-panel session and viewport checks remain outstanding. |
 | Day 4 / Phase 4.1 | Reusable free-only Groq/OpenRouter/Gemini AI service, provider configuration, sanitized catalog verification, bounded retries/cooldowns, and focused tests are implemented. |
 | Day 4 / Phase 4.2 | Non-blocking, bounded per-delivery commentary generation is wired after commit and score broadcast. Groq is primary, OpenRouter is fallback, and unsafe or failed generations use deterministic stored-data commentary. |
@@ -32,6 +32,7 @@ The hackathon brief asks for a mobile-first cricket experience that fans can kee
 | Day 4 / Phase 4.10 | Final automated regression, schema validation, lint and production build are run with mocked AI providers. Live provider checks are not repeated; persistence migration status and any real-database verification are reported separately. |
 | Phase 5.3.1 | **Strict timing targets missed.** In [ten minutes with 50 local clients](docs/phase-5.3.1.md), all 14,450 receipts arrived in order. Three of 286 active intervals exceeded three seconds. Four of 289 deliveries took over one second to reach clients. |
 | Day 5 / Phases 5.4–5.8 | [Local mixed load and restart results](#day-5-mixed-load-and-restart-checks) use an isolated database and delayed provider failures. Final performance acceptance requires a deployed run. |
+| Day 5 / Phase 5.9 | [Production preparation](#production-deployment) verified locally and with read-only Supabase checks. Hosting, public origins, browser tests and deployed timing acceptance are pending. |
 | Phase 2.6 status | Remains open. Sustained cadence, public-network latency and browser checks across all requested viewports still need verification. |
 | Fixtures | Contract-shaped examples remain under `client/src/data/fixtures.js` for tests. The normal app does not fall back to fixtures when the backend is unavailable. |
 | Manual checks reported by the project owner | Before this UI pass, live score/scorecard updates, innings transition, chase metrics, match result, automatic cycle restart, WebSocket reconnect, missed-delivery replay, outage recovery, and mobile responsiveness were reported working locally. |
@@ -269,7 +270,7 @@ Each app has its own `package.json` and lockfile. The root `.env.example` contai
 
 ## Prerequisites
 
-- Node.js 22 LTS and npm.
+- Node.js 22.12 or later in the 22.x LTS line and npm. Use a current patched 22.x release.
 - A Supabase PostgreSQL project, or another reachable PostgreSQL database.
 - Network access from the backend machine to the configured database.
 - Git and a terminal.
@@ -283,9 +284,11 @@ Copy the root `.env.example` to `server/.env` only if `server/.env` does not alr
 | `DATABASE_URL` | Yes | Runtime PostgreSQL connection used by Prisma’s `pg` adapter. Use the Supabase shared session pooler on port 5432 for IPv4-compatible pooled connections. |
 | `DIRECT_URL` | Optional (recommended for migrations) | Prisma CLI connection. Use the direct endpoint if the machine supports IPv6 or the project has Supabase’s IPv4 add-on. On IPv4-only networks, use the session-pooler URL. If unset, Prisma falls back to `DATABASE_URL`, which must then be session mode. |
 | `SUPABASE_CA_CERT_PATH` | Yes for verified Supabase TLS | Path relative to the server working directory for the root CA certificate downloaded from Supabase Database Settings → SSL Configuration. Keep the certificate in ignored `server/certs/`. |
-| `JWT_SECRET` | Yes | Secret used to sign and verify auth tokens. Choose a long random value and keep it out of Git. |
-| `PORT` | No | HTTP server port; defaults to `3000`. |
-| `BROWSER_ORIGINS` | Optional locally | Comma-separated, exact browser origins allowed for HTTP and WebSocket upgrades. Include the scheme and any non-default port. Omit paths and trailing slashes. Configure this before exposing the demo to the public. |
+| `JWT_SECRET` | Yes | Run `npm run jwt:init` from `server/` once per environment. Generates 48 random bytes in the private file without printing the key. Production rejects blank, template and short values. |
+| `NODE_ENV` | Production | Set `production` on the server to enforce production checks and the 2,000/10,000 ms timing settings. |
+| `PORT`, `BIND_HOST` | Host-specific | Use the assigned port or default `3000`. Production listens on `0.0.0.0` unless overridden. Bind to `127.0.0.1` behind local Caddy. |
+| `TRUST_PROXY` | No | Defaults to `false`. Set `loopback` only when a trusted local reverse proxy handles all public traffic. |
+| `BROWSER_ORIGINS` | Production | Exact HTTPS frontend origins for HTTP, preflight and WebSocket upgrades. Separate multiple origins with commas. Include any non-default port. Omit paths, trailing slashes and wildcards. |
 | `DELIVERY_INTERVAL_MS` | No | Elapsed-time-aware target between simulator tick starts, including database transaction work. Defaults to `2000` ms; accepted range is `500`–`3000` ms. Database/network failures can still exceed the target and are reported by diagnostics. |
 | `MATCH_INTERVAL_MS` | No | Minimum completed-match pause before the next `demo` cycle, in milliseconds. Defaults to `10000` with an accepted range of `500`–`10000`. |
 | `DIAGNOSTICS_ENABLED` | No | Set to `true` for structured request, database, simulator, pool, and WebSocket timing logs. Disabled by default. |
@@ -312,8 +315,8 @@ Copy the root `.env.example` to `server/.env` only if `server/.env` does not alr
 | `AI_COMMENTARY_QUEUE_CAPACITY` | No | Pending plus in-flight delivery capacity, default 100 (bounded to 1–5000); overflow immediately uses a deterministic line. |
 | `AI_COMMENTARY_RECOVERY_LIMIT` | No | Maximum unfinished deliveries in each recovery page. Defaults to 6 and is capped at 24. Restart scans process one page at a time through the initial sequence watermark. |
 | `AI_INNINGS_SUMMARY_RECOVERY_PAGE_SIZE` | No | Completed unsummarized innings scanned per restart-recovery page, default 12 and capped at 100. |
-| `VITE_API_BASE_URL` | No | Public API origin (scheme and host only) for deployments where frontend and backend use different origins. Leave blank for same-origin `/api` requests. Never put secrets here. |
-| `VITE_WS_BASE_URL` | No | Optional public WebSocket origin (scheme and host only). Leave blank to derive `ws://` or `wss://` from the API/page origin. Never put secrets here. |
+| `VITE_API_BASE_URL` | Split hosting | Public HTTPS API origin without `/api`. Blank uses same-origin requests. |
+| `VITE_WS_BASE_URL` | No | Public WSS or HTTPS origin without `/ws`. Blank derives the socket URL from the API or page. HTTPS requires WSS. |
 
 For local development, leave both client values blank. Vite proxies `/api` and `/ws` to `http://127.0.0.1:3000`; set `KRIKBUZZ_DEV_PROXY_TARGET` in the shell only if the backend uses another local origin. In production, serve the API and frontend on one origin or set the two client variables to public service origins. HTTPS pages use `wss://` automatically.
 
@@ -321,7 +324,24 @@ For a split-origin deployment, copy `client/.env.example` to `client/.env.local`
 
 In the Supabase Dashboard, open the project’s **Connect** dialog and copy the connection strings there. Use the **Session pooler** string on port `5432` for `DATABASE_URL`. For `DIRECT_URL`, use the **Direct connection** string only when IPv6 or the IPv4 add-on is available; otherwise use the session-pooler string as well. Add `sslmode=verify-full&sslrootcert=certs/supabase-ca.crt` to both URLs. Download the root CA certificate under **Database Settings → SSL Configuration** and save it as `server/certs/supabase-ca.crt`; set `SUPABASE_CA_CERT_PATH=certs/supabase-ca.crt`. The Prisma `pg` adapter loads that certificate and sets `ssl.rejectUnauthorized` to `true`; do not disable certificate verification. Percent-encode reserved characters in the database password. Do not use the transaction pooler for this persistent Node.js backend. Supabase documents `verify-full` as requiring its CA certificate for certificate and hostname verification ([SSL configuration](https://supabase.com/docs/guides/database/connecting-to-postgres#ssl)).
 
-When diagnostics are enabled, the backend writes sanitized JSONL records to `server/logs/diagnostics.jsonl` when started from the `server/` directory. Records include only route templates, request IDs, timings, Prisma codes/categories, pool counts, match IDs and sequence metadata. They do not include SQL, query parameters, raw error messages, credentials, tokens or connection hosts. The file is local, created with owner-only permissions, and ignored by Git.
+When diagnostics are enabled, the backend writes sanitized JSONL records to `server/logs/diagnostics.jsonl` when started from the `server/` directory. Records include route templates, request IDs, timings, Prisma codes/categories, pool counts, match IDs, sequence metadata and bounded commentary fallback categories. They omit SQL, query parameters, raw provider text, credentials, tokens and connection hosts. The file is local, created with owner-only permissions, and ignored by Git.
+
+## Production deployment
+
+**Phase 5.9 is prepared for a supervised deployment. No public service has been deployed.** Use the [step-by-step deployment guide](docs/deployment.md) and the [server environment template](deploy/server.env.example), [systemd service](deploy/krikbuzz.service) and [Caddyfile](deploy/Caddyfile).
+
+1. Select a free VM near the Tokyo database and point an API hostname you control at it. Serve the static client on Cloudflare Pages. Build from `client/` with `npm ci` and `npm run build` using the public HTTPS API origin. Upload only `dist/`. Record the assigned HTTPS frontend origin.
+2. On the VM, install Node.js 22.12+ within 22.x. From `server/` run `npm ci --include=dev`. Create a private `.env` from the deployment template, supply the exact frontend origin, existing verified database settings, CA and provider keys, then run `npm run jwt:init` once. Use a distinct production key.
+3. Run `npm run db:generate`, `npm run db:status` and `npm run check:production`. The existing Supabase database has all four migrations. Skip migration deployment when current. Never reset or reseed the existing project.
+4. Stop all previous simulators. Install one service and the HTTPS/WSS proxy as described in the guide. The service runs the same entry point as `npm start`. Check `/api/health`, `/matches/demo`, ordered reconnect and the real network timings. Keep exactly one backend running.
+
+### Phase 5.9 verification and limitations
+
+- **Startup and access.** An isolated TLS database accepted all four migrations. A repeated deploy had nothing to apply. A production-mode Windows smoke test verified dynamic ports, exact health JSON, allowed and denied browser origins, ten ordered socket deliveries, duplicate admin start rejection and a second process refused on another port. The SIGTERM handler was invoked through a test hook on Windows. The socket closed with 1001, the process exited cleanly and restart continued at the next sequence. Linux service management and public TLS still require a host check.
+- **Existing Supabase project.** Four migration checksums matched, Prisma reported current and the persisted `demo` state passed the read-only preflight with temporary production settings. Two TLS sessions confirmed exclusion and handoff using a separate temporary advisory key. No Supabase records or migration history changed. The local JWT is set. The deployment still needs its own secret, real browser origin and production settings.
+- **Fresh mixed regression.** In 99 seconds with isolated local PostgreSQL and delayed AI stubs, 50 clients received all 2,100 receipts for 42 deliveries alongside 701 HTTP requests. There were zero sequence errors, duplicates, transaction failures or threshold violations. Active intervals averaged 2,009.63 ms and peaked at 2,050.73 ms. P95 was 40.36 ms to commit, 24.51 ms from commit to receipt and 66.54 ms overall. Ten missed deliveries replayed in order. Shutdown left zero database sessions.
+- **Commentary.** The [fallback investigation](docs/deployment.md#commentary-fallback-investigation) traced 253 of 289 earlier lines to validation, response format and provider failures. A reproducible rejection of valid dot-ball wording was fixed. No live AI requests were made in this phase. The previous 87.54% fallback rate has yet to be remeasured.
+- **Performance.** The earlier remote-database run missed three active cadence targets and four one-second delivery targets. Windows checks used a portable Node installation. Free VM availability, idle reclamation, database latency, provider limits and public browser performance remain deployment risks. Strict acceptance is open.
 
 ## Free AI provider foundation
 
@@ -443,7 +463,7 @@ Edit `server/.env` privately with the database and admin settings from the table
 
 ## Database setup, migrations, and seeding
 
-From the repository root, validate the schema, generate Prisma Client, apply the migration, and seed the database:
+**Fresh development databases only.** The commands below create local development state. For an existing Supabase database, follow the [production migration checks](docs/deployment.md#check-the-existing-database) and skip seeding.
 
 ```bash
 (cd server && npx prisma validate --config prisma7.config.ts)
@@ -640,7 +660,7 @@ The utility is tested with controlled sockets and timers. A future cursor is rej
 | 5.4 Concurrent load | PASS locally | 42 persisted deliveries, 2,100 matching receipts across 50 continuous sockets and 701 successful HTTP requests during load. All 50 clients also received three approved chats, three leaderboard updates, four summaries and commentary for every stored ball. |
 | 5.5 Latency | PASS locally | The active intervals and end-to-end receipts stayed within the local thresholds. Deployed acceptance is pending. |
 | 5.6 Recovery | PASS locally | The restarted backend resumed at sequence 13 with the first innings saved at 4/10 after 12 legal balls. Workers recovered all 12 missing lines and one summary. No gaps, duplicates, order errors, score mismatches or socket errors occurred. |
-| 5.7 Security and errors | PARTIAL | Authorization, request bounds, moderation, rate limits, origin checks and failure handling passed regression tests. The private JWT secret and deployment origin list were unset. |
+| 5.7 Security and errors | PARTIAL at that checkpoint | Authorization, request bounds, moderation, rate limits, origin checks and failure handling passed regression tests. Phase 5.9 subsequently initialized the private local JWT secret. The final production origin is pending. |
 | 5.8 Resources and regression | PASS locally | All 55 sockets detached, including the reconnect and replay clients. Shutdown left zero active timers and zero test database sessions. All 302 tests, lint, production build and Prisma validation passed. Supabase reported all four migrations current. |
 
 | Timing (ms) | Samples | Min | Mean | P95 | Max | Violations |
@@ -852,8 +872,8 @@ socket.onmessage = ({ data }) => {
 - Passwords use Argon2id; JWTs are verified on the server, and the server assigns new users the `fan` role. Admin privileges come from the seed configuration.
 - Request bodies are validated with Zod. Error logging omits full error messages to reduce the chance of printing credentials.
 - Chat sending is fan-authenticated and rate limited. Gemini moderation runs before message persistence: safe content is approved automatically, abusive content returns `422`, and uncertain/provider-failure cases remain pending. The model receives only the candidate message text. Admin review stays available for pending messages. Live Gemini moderation was verified with the configured key and `gemini-helium`.
-- Set `BROWSER_ORIGINS` to the trusted frontend origins, including the public same-origin URL if applicable. When configured, HTTP requests, preflight and WebSocket upgrades with other origins receive HTTP 403 before any database lookup. Invalid configuration fails at startup. A blank setting preserves permissive development behavior. Requests without an Origin header still use the normal authentication and authorization checks.
-- Chat and Ask the Match apply process-local limits. Login and signup have no dedicated throttle. Check edge throttling and the effective client IP behind the deployment proxy before public use.
+- Set `BROWSER_ORIGINS` to the trusted frontend origins, including the public same-origin URL if applicable. When configured, HTTP requests, preflight and WebSocket upgrades with other origins receive HTTP 403 before any database lookup. Invalid configuration fails at startup. Only development and tests allow a blank setting. Requests without an Origin header still use the normal authentication and authorization checks.
+- Authentication uses separate 60-second windows for signup (10 per IP), login (20 per IP) and login by normalized email (5 across IPs). Excess requests return 429 with `Retry-After`. These limits count attempts, including successful logins. Each map retains up to 2,000 keys. Like chat and Ask limits, they reset on restart. Verify the client IP behind the proxy.
 - Keep provider keys in `server/.env`; never expose them through a `VITE_` variable or browser bundle. Gemini is used only for chat moderation. Commentary, Ask the Match and innings summaries use server-side Groq with OpenRouter free fallback, while every generated answer/highlight is restricted to server-calculated persisted facts.
 
 ## Known limitations and setup dependencies
@@ -873,9 +893,9 @@ socket.onmessage = ({ data }) => {
 - The owner-reported manual checks cover live scores, scorecards, reconnect replay, innings transition, completed match result, cycle restart, outage recovery, and responsive layout. This Phase 3.8 run did not perform browser verification at the listed viewport widths; no new browser pass is claimed here.
 - The prior concurrent REST failures were followed by instrumented P2028 transaction-acquisition failures. Single-statement read paths and shorter simulator transactions were implemented; the latest 375-request local run had no failures. This does not establish long-run or deployed stability.
 - A previous run recorded a 5,601 ms gap with `P2028` followed by `ENETUNREACH`. Phase 5.3.1 had no failed transactions in the live-provider run, but three active intervals still exceeded three seconds.
-- The WebSocket score stream remains public. The optional browser origin check does not authenticate clients.
+- The WebSocket score stream remains public. Browser origins are required in production. Clients without an Origin header still need authentication on protected HTTP routes.
 - Restart recovery scans unfinished stored deliveries in bounded pages and can take longer than simulator startup. Provider failures, cooldowns, timeouts, invalid output and queue overflow trigger deterministic fallback. Ask the Match supports only fact categories backed by stored data. The mixed test verifies recovery of unfinished commentary and innings summaries across a backend process restart.
-- The simulator is in-process. There is no distributed leader election or multi-instance coordination; run one backend instance for the demo.
+- The in-process simulator requires one backend. A dedicated PostgreSQL session guards startup with an advisory lock. This consumes one connection in addition to the application pool. The socket hub and rate limits remain process-local. Stop the old service before every replacement.
 - The local REST load passed. Phase 5.3.1 preserved delivery order and completeness across 50 local clients. Generation-to-receipt P95 was 580.43 ms, but four deliveries exceeded the one-second limit. Production availability remains unverified.
 
 ## Upcoming development roadmap

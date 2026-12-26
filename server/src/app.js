@@ -10,6 +10,10 @@ import { browserOrigins, permitsOrigin } from './middleware/origins.js'
 export function createApp({ prismaProvider = getPrismaClient, simulatorStarter, matchEventPublisher, chatRateLimiter, chatModerator, matchAsker, askRateLimiter } = {}) {
   const app = express()
   app.disable('x-powered-by')
+  if (process.env.TRUST_PROXY === 'loopback') app.set('trust proxy', 'loopback')
+  else if (process.env.TRUST_PROXY && process.env.TRUST_PROXY !== 'false') {
+    throw new Error('TRUST_PROXY must be loopback or false')
+  }
   const origins = browserOrigins()
   if (origins) {
     app.use((req, res, next) => {
@@ -18,7 +22,7 @@ export function createApp({ prismaProvider = getPrismaClient, simulatorStarter, 
       next()
     })
   }
-  app.use(cors(origins ? { origin: true } : {}))
+  app.use(cors({ origin: origins ? true : '*', exposedHeaders: ['Retry-After'] }))
   app.use(express.json({ limit: '32kb' }))
   app.use(diagnosticsMiddleware)
 

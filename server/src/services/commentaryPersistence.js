@@ -30,6 +30,16 @@ function validResult(result) {
     (result.source === 'ai' ? result.fallbackReason == null : typeof result.fallbackReason === 'string' && result.fallbackReason.length <= 80))
 }
 
+// Never copy arbitrary provider error strings into diagnostics.
+export function fallbackCategory(reason) {
+  if (['ungrounded_or_malformed', 'malformed_response', 'missing_result', 'sequence_mismatch',
+    'restart_recovery', 'queue_overflow', 'source_sequence_gap'].includes(reason)) return reason
+  for (const category of ['rate_limited', 'provider_cooldown', 'invalid_response', 'timeout', 'not_configured']) {
+    if (reason?.includes(category)) return category
+  }
+  return 'other'
+}
+
 function toUpdateFrame(result) {
   return {
     type: 'commentary_update',
@@ -109,7 +119,7 @@ export function createCommentaryPersistence({
         logDiagnostic({
           event: 'commentary.persisted', matchId: result.matchId, seq: result.seq,
           cycle: result.cycle, innings: result.innings, source: result.source,
-          fallbackReason: result.fallbackReason, persistenceDurationMs,
+          reason: result.source === 'fallback' ? fallbackCategory(result.fallbackReason) : null, persistenceDurationMs,
         })
         return true
       } catch (error) {

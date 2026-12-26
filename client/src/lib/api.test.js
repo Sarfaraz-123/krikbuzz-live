@@ -149,6 +149,12 @@ describe('frontend API client', () => {
   })
 
   it('builds same-origin development and HTTPS production socket URLs without secrets', () => {
+    expect(createWebSocketUrl({ matchId: 'demo', since: 3, location: { origin: 'https://fans.example' }, baseUrl: 'wss://stream.example' }))
+      .toBe('wss://stream.example/ws?matchId=demo&since=3&commentarySince=0')
+    expect(createWebSocketUrl({ matchId: 'demo', since: 1, location: { origin: 'https://fans.example' }, baseUrl: '' }))
+      .toBe('wss://fans.example/ws?matchId=demo&since=1&commentarySince=0')
+    expect(() => createWebSocketUrl({ matchId: 'demo', since: 3, location: { origin: 'https://fans.example' }, baseUrl: 'ws://stream.example' }))
+      .toThrow(/secure/)
     expect(createWebSocketUrl({ matchId: 'demo', since: 8, location: { origin: 'http://localhost:5173' }, baseUrl: '' }))
       .toBe('ws://localhost:5173/ws?matchId=demo&since=8&commentarySince=0')
     expect(createWebSocketUrl({ matchId: 'demo', since: 9, location: { origin: 'https://app.example' }, baseUrl: 'https://api.example' }))

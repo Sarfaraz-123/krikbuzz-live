@@ -49,6 +49,18 @@ function aiWithText(makeText) {
 describe('non-blocking delivery commentary', () => {
   afterEach(() => vi.useRealTimers())
 
+  it('accepts a grounded dot ball and rejects the same claim for a scoring delivery', async () => {
+    const events = []
+    const ai = aiWithText((prompt) => JSON.stringify({
+      commentaries: promptDeliveries(prompt).map(({ seq }) => ({ seq, text: 'Batter A faces a dot ball from Bowler B.' })),
+    }))
+    const queue = createCommentaryQueue({ ai, publish: (event) => events.push(event), env: {} })
+    queue.enqueue(ball(1, { batRuns: 0, totalRuns: 0, runs: 0 }))
+    queue.enqueue(ball(2))
+    await queue.flush()
+    expect(events.map((event) => event.source)).toEqual(['ai', 'fallback'])
+  })
+
   it('uses bounded queue configuration values', () => {
     expect(readCommentaryQueueConfig({
       AI_COMMENTARY_BATCH_SIZE: '200', AI_COMMENTARY_FLUSH_MS: '-1',

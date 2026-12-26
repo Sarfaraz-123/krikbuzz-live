@@ -110,6 +110,7 @@ function outcomeTokens(delivery) {
 
   if (delivery.batRuns === 0) {
     tokens.add('dot')
+    if (!delivery.extras && !delivery.isWicket) tokens.add('ball')
   } else if (delivery.batRuns === 1) {
     tokens.add('single')
   } else if (delivery.batRuns === 2) {
@@ -206,6 +207,7 @@ export function deterministicCommentary(delivery, fallbackReason) {
 function commentaryPrompt(deliveries) {
   return [
     'Write one natural, concise, plain-text cricket commentary sentence for each delivery in this JSON input.',
+    'Use full player names. For a legal scoreless non-wicket delivery use "[batter] faces a dot ball from [bowler]." For runs use "[batter] scores two runs off [bowler]." Substitute the exact recorded run count in words.',
     'Use the recorded batter and bowler names, then describe the exact bat runs and, when present, the exact extras and extra type. Mention a wicket only when isWicket is true; never guess how the batter was dismissed.',
     'Use correct cricket phrasing and singular/plural grammar. Avoid bare labels such as "Four runs" and incorrect phrases such as "Single runs"; name the batter and bowler in every line.',
     'Use only supplied fields. Never invent aggregate scores, teams, shot types or directions, fielding positions, fielders, bowling speed, match context, dismissal details, or any other absent fact.',

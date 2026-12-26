@@ -1,6 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createServer } from 'node:http'
-import { startServer } from '../src/server.js'
+import { startServer as startWithLock } from '../src/server.js'
+
+// Unit tests use fake Prisma clients and must never lock a configured database.
+const startServer = (options) => startWithLock({ acquireLock: async () => async () => {}, ...options })
 
 const originalJwtSecret = process.env.JWT_SECRET
 const runningServers = new Set()
@@ -51,6 +54,50 @@ describe('HTTP server lifecycle', () => {
     expect(prismaProvider).not.toHaveBeenCalled()
   })
 
+  it('refuses a second owner before listening or starting background work', async () => {
+    process.env.JWT_SECRET = 'test-only-second-server'
+    const start = vi.fn()
+    const disconnect = vi.fn()
+    await expect(startServer({
+      port: 0, prismaProvider: () => ({ $connect: async () => {} }),
+      acquireLock: async () => { throw new Error('already owned') },
+      commentaryPersistenceService: { start }, inningsSummaryWorker: { start },
+      simulatorStarter: start, disconnect, httpServerFactory: makeServerFactory(),
+    })).rejects.toThrow('already owned')
+    expect(start).not.toHaveBeenCalled()
+    expect([...runningServers][0].listening).toBe(false)
+    expect(disconnect).toHaveBeenCalledOnce()
+  })
+
+  it('stops the live runner and exits unsuccessfully on lost database ownership', async () => {
+    process.env.JWT_SECRET = 'test-only-server-owner'
+    const originalExit = process.exitCode
+    const noop = async () => {}
+    const stop = vi.fn()
+    const release = vi.fn()
+    const disconnect = vi.fn()
+    let lost
+    const app = await startServer({
+      port: 0, host: '127.0.0.1', prismaProvider: () => ({ $connect: noop }),
+      acquireLock: async (onLost) => { lost = onLost; return release },
+      simulatorStarter: async () => true, simulatorStopper: stop, disconnect,
+      commentaryPersistenceService: { start: noop, stop: noop },
+      inningsSummaryWorker: { start: noop, stop: noop },
+    })
+    try {
+      vi.spyOn(console, 'error').mockImplementation(() => {})
+      lost()
+      expect(process.exitCode).toBe(1)
+      await vi.waitFor(() => expect(disconnect).toHaveBeenCalledOnce())
+      expect(stop).toHaveBeenCalledWith('demo')
+      expect(release).toHaveBeenCalledOnce()
+      expect(app.server.listening).toBe(false)
+    } finally {
+      process.exitCode = originalExit
+      await app.shutdown()
+    }
+  })
+
   it('starts the simulator only after the HTTP port is listening and drains it before Prisma disconnect', async () => {
     process.env.JWT_SECRET = 'test-secret-long-enough-for-server-tests'
     const calls = []
@@ -60,6 +107,10 @@ describe('HTTP server lifecycle', () => {
       port: 0,
       installSignalHandlers: false,
       prismaProvider: () => prisma,
+      acquireLock: async () => {
+        calls.push('lock')
+        return async () => { calls.push('unlock') }
+      },
       disconnect: async () => { calls.push('disconnect') },
       simulatorStarter: async () => {
         calls.push(`simulator-start:${httpServer.listening}`)
@@ -77,9 +128,9 @@ describe('HTTP server lifecycle', () => {
     })
 
     expect(httpServer.listening).toBe(true)
-    expect(calls).toEqual(['connect', 'commentary-start', 'summary-start', 'simulator-start:true'])
+    expect(calls).toEqual(['connect', 'lock', 'commentary-start', 'summary-start', 'simulator-start:true'])
     await started.shutdown()
-    expect(calls).toEqual(['connect', 'commentary-start', 'summary-start', 'simulator-start:true', 'simulator-stop', 'summary-stop', 'commentary-stop', 'websocket-close', 'disconnect'])
+    expect(calls).toEqual(['connect', 'lock', 'commentary-start', 'summary-start', 'simulator-start:true', 'simulator-stop', 'summary-stop', 'commentary-stop', 'websocket-close', 'unlock', 'disconnect'])
     expect(httpServer.listening).toBe(false)
   })
 

@@ -4,6 +4,8 @@ import { resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { createApp } from './app.js'
 import { getPrismaClient, disconnectPrisma } from './db/client.js'
+import { acquireSimulatorLock } from './db/simulatorLock.js'
+import { validateRuntime } from './runtime.js'
 import { logSafeError } from './logging.js'
 import { describeConnectionUrl, flushDiagnosticLog, logDiagnostic, safeErrorCategory } from './diagnostics.js'
 import { startSimulator, stopSimulator } from './simulator/runner.js'
@@ -29,9 +31,10 @@ function closeHttpServer(server) {
 
 export async function startServer({
   port = Number(process.env.PORT || 3000),
-  host,
+  host = process.env.BIND_HOST || (process.env.NODE_ENV === 'production' ? '0.0.0.0' : undefined),
   installSignalHandlers = true,
   prismaProvider = getPrismaClient,
+  acquireLock = acquireSimulatorLock,
   simulatorStarter = startSimulator,
   simulatorStopper = stopSimulator,
   commentaryPersistenceService = commentaryPersistence,
@@ -41,21 +44,34 @@ export async function startServer({
   httpServerFactory = createServer,
   websocketHubFactory = createWebSocketHub,
 } = {}) {
-  if (!process.env.JWT_SECRET) {
-    throw new Error('JWT_SECRET is required. Copy .env.example to server/.env and set it before starting.')
-  }
-
-  const prisma = prismaProvider()
-  const server = httpServerFactory(appFactory())
-  const websocketHub = websocketHubFactory({ server })
+  validateRuntime(process.env, port)
   let shutdownPromise
+  let releaseLock
+  let lockLost = false
   let simulatorStarted = false
   let simulatorStartupPromise
   let commentaryPersistenceStarted = false
   let inningsSummaryStarted = false
+  const app = appFactory({
+    simulatorStarter: (matchId) => {
+      if (shutdownPromise || !simulatorStarted || lockLost) return false
+      if (process.env.NODE_ENV === 'production' && matchId !== 'demo') return false
+      return simulatorStarter(matchId)
+    },
+  })
+  const prisma = prismaProvider()
+  const server = httpServerFactory(app)
+  const websocketHub = websocketHubFactory({ server })
 
   function onSignal(signal) {
     void shutdown(signal).catch((error) => logSafeError('Server shutdown failed', error))
+  }
+
+  function onLockLost() {
+    lockLost = true
+    console.error('Simulator database session lost. Shutting down.')
+    process.exitCode = 1
+    if (simulatorStartupPromise) void shutdown().catch((error) => logSafeError('Server shutdown failed', error))
   }
 
   async function shutdown(signal) {
@@ -98,6 +114,11 @@ export async function startServer({
         shutdownError ??= error
       }
       try {
+        await releaseLock?.()
+      } catch (error) {
+        shutdownError ??= error
+      }
+      try {
         await disconnect()
       } catch (error) {
         shutdownError ??= error
@@ -109,12 +130,14 @@ export async function startServer({
 
   try {
     await prisma.$connect()
+    releaseLock = await acquireLock(onLockLost)
     logDiagnostic({
       event: 'db.connected',
       runtime: describeConnectionUrl(process.env.DATABASE_URL),
       migration: describeConnectionUrl(process.env.DIRECT_URL || process.env.DATABASE_URL),
     })
     await listen(server, port, host)
+    if (lockLost) throw new Error('Lost simulator lock during startup')
     // Simulator work can mutate PostgreSQL, so it must never begin until this
     // process owns its HTTP port. A failed bind exits through the cleanup path.
     if (installSignalHandlers) {
@@ -123,8 +146,10 @@ export async function startServer({
     }
     commentaryPersistenceStarted = true
     await commentaryPersistenceService.start('demo')
+    if (shutdownPromise || lockLost) throw new Error('Startup interrupted')
     inningsSummaryStarted = true
     await inningsSummaryWorker.start('demo')
+    if (shutdownPromise || lockLost) throw new Error('Startup interrupted')
     simulatorStartupPromise = Promise.resolve()
       .then(() => simulatorStarter('demo'))
       .then((started) => {
@@ -132,7 +157,8 @@ export async function startServer({
         return started
       })
     await simulatorStartupPromise
-    console.log(`Krikbuzz Live API listening on port ${port}`)
+    if (shutdownPromise || lockLost) throw new Error('Startup interrupted')
+    console.log(`Krikbuzz Live API listening on port ${server.address().port}`)
   } catch (error) {
     logSafeError('Server startup failed', error)
     logDiagnostic({
@@ -156,7 +182,8 @@ const isDirectRun = process.argv[1] && pathToFileURL(resolve(process.argv[1])).h
 if (isDirectRun) {
   try {
     await startServer()
-  } catch {
+  } catch (error) {
+    logSafeError('Unable to start Krikbuzz Live', error)
     process.exitCode = 1
   }
 }

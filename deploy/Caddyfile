@@ -1,0 +1,4 @@
+# Replace with the API hostname you control, pointing directly at this host.
+api.example.com {
+	reverse_proxy 127.0.0.1:3000
+}

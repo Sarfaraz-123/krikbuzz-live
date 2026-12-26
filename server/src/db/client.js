@@ -6,6 +6,7 @@ import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { currentDatabaseContext, describeConnectionUrl, diagnosticsEnabled, logDiagnostic, monotonicNow, safeErrorCategory, setPoolStatsProvider } from '../diagnostics.js'
 import { logSafeError } from '../logging.js'
+import { sessionUrl } from '../runtime.js'
 
 let prisma
 let pool
@@ -36,11 +37,15 @@ class MeasuredPool extends pg.Pool {
   }
 }
 
+export function createSessionClient() {
+  getPrismaClient()
+  return new pg.Client(pool.options)
+}
+
 // Benchmark only. The probe uses an independent, warm connection so a pool
 // wait or TLS handshake cannot be mistaken for a warm database round trip.
 export async function openDatabaseProbe() {
-  getPrismaClient()
-  const client = new pg.Client(pool.options)
+  const client = createSessionClient()
   client.on('error', (error) => logSafeError('Database probe failed', error))
   await client.connect()
   return {
@@ -72,15 +77,14 @@ export function getPrismaClient() {
     throw new Error('SUPABASE_CA_CERT_PATH must point to the Supabase root CA certificate for verified TLS.')
   }
   let ca
-  let runtimeUrl
   try {
     ca = readFileSync(resolve(process.cwd(), caCertPath), 'utf8')
-    runtimeUrl = new URL(connectionString)
   } catch {
     throw new Error('The configured Supabase root CA certificate could not be read; verify SUPABASE_CA_CERT_PATH.')
   }
-  if (runtimeUrl.searchParams.get('sslmode') !== 'verify-full') {
-    throw new Error('DATABASE_URL must use sslmode=verify-full when verified Supabase TLS is configured.')
+  const runtimeUrl = sessionUrl(connectionString)
+  if (!runtimeUrl) {
+    throw new Error('DATABASE_URL requires direct or session mode and sslmode=verify-full without conflicting SSL options.')
   }
   // node-postgres parses connection-string SSL fields after PoolConfig and can
   // replace its `ssl` object. Remove those URL fields after validating the

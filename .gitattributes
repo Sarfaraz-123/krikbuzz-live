@@ -1,2 +1,3 @@
 # Preserve the SQL bytes used by Prisma's migration checksums on Windows.
 server/prisma/migrations/*/migration.sql text eol=lf
+deploy/* text eol=lf

@@ -1,0 +1,26 @@
+[Unit]
+Description=Krikbuzz Live API, WebSocket hub and demo simulator
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=krikbuzz
+Group=krikbuzz
+WorkingDirectory=/opt/krikbuzz-live/server
+Environment=NODE_ENV=production
+ExecStartPre=/usr/bin/node scripts/check-production.mjs
+ExecStart=/usr/bin/node src/server.js
+Restart=on-failure
+RestartSec=10s
+KillSignal=SIGTERM
+TimeoutStopSec=45s
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/opt/krikbuzz-live/server/logs
+
+[Install]
+WantedBy=multi-user.target

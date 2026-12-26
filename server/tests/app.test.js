@@ -56,6 +56,41 @@ describe('required API contract', () => {
 })
 
 describe('authentication and roles', () => {
+  it('limits normalized login accounts across IPs before database access and resets after one minute', async () => {
+    vi.stubEnv('TRUST_PROXY', 'loopback')
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1000)
+    const findUnique = vi.fn().mockResolvedValue(null)
+    const app = createApp({ prismaProvider: () => ({ user: { findUnique } }) })
+    const attempt = (i) => request(app).post('/api/auth/login').set('X-Forwarded-For', '192.0.2.' + i)
+      .send({ email: i % 2 ? 'FAN@example.test' : ' fan@example.test ', password: 'test-only' })
+    for (let i = 1; i <= 5; i++) await attempt(i).expect(401)
+    await attempt(6).expect(429).expect('Retry-After', '60')
+    expect(findUnique).toHaveBeenCalledTimes(5)
+    clock.mockReturnValue(61000)
+    await attempt(7).expect(401)
+  })
+
+  it('limits login and signup separately and ignores forwarded IPs by default', async () => {
+    vi.stubEnv('TRUST_PROXY', 'false')
+    const app = createApp()
+    for (const [route, limit] of [['signup', 10], ['login', 20]]) {
+      const attempt = (i) => request(app).post('/api/auth/' + route).set('X-Forwarded-For', '192.0.2.' + i).send({})
+      for (let i = 1; i <= limit; i++) await attempt(i).expect(400)
+      await attempt(limit + 1).expect(429).expect('Retry-After', /^\d+$/)
+    }
+  })
+
+  it('uses the nearest untrusted client behind the loopback proxy', async () => {
+    vi.stubEnv('TRUST_PROXY', 'loopback')
+    const app = createApp()
+    const signup = (address) => request(app).post('/api/auth/signup').set('X-Forwarded-For', address).send({})
+    for (let i = 0; i < 10; i++) await signup('192.0.2.5').expect(400)
+    await signup('192.0.2.20, 192.0.2.5').expect(429)
+    await signup('192.0.2.20').expect(400)
+    vi.stubEnv('TRUST_PROXY', 'true')
+    expect(() => createApp()).toThrow(/TRUST_PROXY/)
+  })
+
   it('creates a fan account and never returns its password hash', async () => {
     process.env.JWT_SECRET = secret
     const create = vi.fn().mockImplementation(({ data }) => ({ id: 11, ...data }))

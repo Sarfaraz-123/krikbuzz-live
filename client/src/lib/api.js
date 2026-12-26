@@ -299,7 +299,13 @@ export function createWebSocketUrl({ matchId, since, commentarySince = 0, baseUr
   const configuredBase = baseUrl || runtimeEnv().VITE_API_BASE_URL || ''
   if (!configuredBase && !location?.origin) throw new TypeError('A browser location or WebSocket base URL is required')
   const endpoint = new URL('/ws', configuredBase ? new URL(configuredBase, location?.origin) : location.origin)
-  endpoint.protocol = endpoint.protocol === 'https:' ? 'wss:' : 'ws:'
+  if (!['http:', 'https:', 'ws:', 'wss:'].includes(endpoint.protocol) || endpoint.username || endpoint.password) {
+    throw new TypeError('Invalid WebSocket service origin')
+  }
+  endpoint.protocol = ['https:', 'wss:'].includes(endpoint.protocol) ? 'wss:' : 'ws:'
+  if (location?.origin?.startsWith('https:') && endpoint.protocol !== 'wss:') {
+    throw new TypeError('HTTPS pages require secure WebSockets')
+  }
   endpoint.searchParams.set('matchId', matchId)
   endpoint.searchParams.set('since', String(since))
   endpoint.searchParams.set('commentarySince', String(commentarySince))

@@ -22,6 +22,7 @@
     "verify:chat-gemini": "node scripts/verify-chat-gemini.mjs",
     "verify:ai-providers": "node scripts/verify-ai-providers.mjs",
     "verify:commentary-ai": "node scripts/verify-commentary-ai.mjs",
+    "verify:commentary-live": "node scripts/verify-commentary-live.mjs",
     "verify:commentary-e2e": "node scripts/verify-commentary-e2e.mjs",
     "verify:predictions-db": "node scripts/verify-predictions-db.mjs",
     "seed": "node prisma/seed.js",

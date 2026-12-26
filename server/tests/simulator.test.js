@@ -5,6 +5,7 @@ vi.mock('../src/db/client.js', () => ({ getPrismaClient }))
 
 const { readDeliveryInterval, readMatchInterval, startSimulator, stopSimulator } = await import('../src/simulator/runner.js')
 const { subscribeToBalls, subscribeToMatchEvents } = await import('../src/services/ballBus.js')
+const { createCommentaryQueue } = await import('../src/services/commentaryQueue.js')
 
 // Model the two SQL results while leaving the transaction boundary under the
 // test's control. Keep a copy of every write so rollback can be simulated.
@@ -44,6 +45,51 @@ afterEach(async () => {
 })
 
 describe('simulator delivery publication', () => {
+  it('commits and publishes the next score while a complete commentary batch is stalled', async () => {
+    vi.useFakeTimers()
+    const match = {
+      id: 'demo', status: 'live', currentCycle: 1, lastSeq: 0, teamAId: 1, teamBId: 2,
+      teamA: { players: [{ id: 11, name: 'Batter' }, { id: 12, name: 'Partner' }] },
+      teamB: { players: [{ id: 21, name: 'Bowler' }] },
+      simulatorState: {
+        cycle: 1, inningsNumber: 1, inningsId: 10, battingTeamId: 1, bowlingTeamId: 2,
+        runs: 0, wickets: 0, legalBalls: 0, strikerId: 11, nonStrikerId: 12, bowlerId: 21,
+        batterIds: [11, 12], bowlerIds: [21], nextBatterIndex: 2, bowlerIndex: 0,
+      },
+    }
+    const tx = deliveryTx(match)
+    getPrismaClient.mockReturnValue({ match: { findUnique: async () => match }, $transaction: (work) => work(tx), $queryRaw: tx.$queryRaw })
+    const stalled = Promise.withResolvers()
+    const ai = { generateText: vi.fn(() => stalled.promise) }
+    const queue = createCommentaryQueue({ env: {}, ai, publish: vi.fn() })
+    const scores = []
+    const unsubscribe = subscribeToBalls((event) => scores.push([event.seq, Date.now()]))
+    try {
+      await startSimulator('demo', {
+        clock: () => Date.now(), deliveryIntervalMs: 2000, enqueueCommentary: queue.enqueue,
+        deliveryPicker: () => ({ batRuns: 1, extras: 0, isWicket: false, isLegal: true }),
+      })
+      await vi.advanceTimersByTimeAsync(6000)
+      expect(ai.generateText).toHaveBeenCalledOnce()
+      expect(queue.getStats()).toMatchObject({ inFlight: 4, queued: 0 })
+      await vi.advanceTimersByTimeAsync(2000)
+      expect(scores.map(([seq]) => seq)).toEqual([1, 2, 3, 4, 5])
+      expect(scores[4][1] - scores[3][1]).toBe(2000)
+      expect(tx.writes).toHaveLength(5)
+      expect(queue.getStats()).toMatchObject({ inFlight: 4, queued: 1, fallback: 0 })
+      stalled.resolve({ ok: false, reason: 'timeout' })
+      await vi.advanceTimersByTimeAsync(1)
+      // The old four-ball batch's deadline cannot force ball five out early.
+      expect(queue.getStats()).toMatchObject({ inFlight: 0, queued: 1, fallback: 4 })
+      expect(ai.generateText).toHaveBeenCalledOnce()
+    } finally {
+      unsubscribe()
+      stalled.resolve({ ok: false, reason: 'timeout' })
+      await stopSimulator('demo')
+      await queue.flush()
+    }
+  })
+
   it('uses the ten-second inter-match interval and validates configured limits', () => {
     expect(readMatchInterval('')).toBe(10_000)
     expect(readMatchInterval('500')).toBe(500)

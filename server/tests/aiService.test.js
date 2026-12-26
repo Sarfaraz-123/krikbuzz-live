@@ -11,6 +11,18 @@ function openAiResponse(status, content = 'ready', usage = {}) {
 }
 
 describe('reusable free-only AI service', () => {
+  it('limits structured output requests to opt-in Groq calls', async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(openAiResponse(200))
+    const service = createAiService({ env: { GROQ_API_KEY: 'test', OPENROUTER_API_KEY: 'test' }, fetchImpl })
+    const responseSchema = { name: 'test', strict: true, schema: { type: 'object' } }
+    await service.generateText({ prompt: 'one', responseSchema })
+    await service.generateText({ prompt: 'two', provider: 'openrouter', model: 'openrouter/free', responseSchema })
+    await service.generateText({ prompt: 'three' })
+    expect(fetchImpl.mock.calls.map(([, options]) => JSON.parse(options.body).response_format)).toEqual([
+      { type: 'json_schema', json_schema: responseSchema }, undefined, undefined,
+    ])
+  })
+
   it('uses the selected provider and rejects paid or unapproved models before network access', async () => {
     const fetchImpl = vi.fn()
     const service = createAiService({ env: { AI_PROVIDER: 'groq', AI_MODEL: 'llama-3.3-70b-versatile', GROQ_API_KEY: 'test' }, fetchImpl })

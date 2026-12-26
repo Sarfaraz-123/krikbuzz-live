@@ -65,7 +65,59 @@ describe('non-blocking delivery commentary', () => {
     expect(readCommentaryQueueConfig({
       AI_COMMENTARY_BATCH_SIZE: '200', AI_COMMENTARY_FLUSH_MS: '-1',
       AI_COMMENTARY_CONCURRENCY: '99', AI_COMMENTARY_QUEUE_CAPACITY: '0',
-    })).toEqual({ batchSize: 20, flushMs: 1_000, concurrency: 8, capacity: 1 })
+    })).toEqual({ batchSize: 20, flushMs: 6_500, concurrency: 8, capacity: 1 })
+  })
+
+  it('groups 30 deliveries at two-second intervals into eight calls under the free-tier defaults', async () => {
+    vi.useFakeTimers()
+    const ai = aiWithText((prompt) => JSON.stringify({
+      commentaries: promptDeliveries(prompt).map((d) => ({ seq: d.seq, text: validTextFor(d) })),
+    }))
+    const events = []
+    const queue = createCommentaryQueue({ ai, env: {}, publish: (e) => events.push(e) })
+    for (let seq = 1; seq <= 30; seq++) {
+      queue.enqueue(ball(seq))
+      await vi.advanceTimersByTimeAsync(2000)
+    }
+    await vi.advanceTimersByTimeAsync(6500)
+    expect(ai.generateText.mock.calls.map(([req]) => promptDeliveries(req.prompt).length)).toEqual([4, 4, 4, 4, 4, 4, 4, 2])
+    expect(events).toHaveLength(30)
+    expect(events.every((event, i) => event.seq === i + 1 && event.source === 'ai')).toBe(true)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('gives only rejected Groq lines a single free alternate attempt and retains sequence order', async () => {
+    const events = []
+    const ai = { generateText: vi.fn(async ({ provider, prompt }) => ({
+      ok: true, provider,
+      text: JSON.stringify({ commentaries: promptDeliveries(prompt).map((d) => ({
+        seq: d.seq, text: d.seq === 2 || (provider === 'openrouter' && d.seq === 1) ? validTextFor(d) : 'Incorrect shot',
+      })) }),
+    })) }
+    const queue = createCommentaryQueue({ ai, env: { OPENROUTER_API_KEY: 'configured' }, publish: (e) => events.push(e) })
+    for (let i = 1; i <= 3; i++) queue.enqueue(ball(i))
+    await queue.flush()
+    expect(ai.generateText).toHaveBeenCalledTimes(2)
+    const [[primary], [alternate]] = ai.generateText.mock.calls
+    expect(primary.responseSchema).toMatchObject({ strict: true, name: 'delivery_commentary' })
+    expect(alternate).toMatchObject({ provider: 'openrouter', model: 'openrouter/free' })
+    expect(alternate.responseSchema).toBeUndefined()
+    expect(promptDeliveries(alternate.prompt).map((d) => d.seq)).toEqual([1, 3])
+    expect(events.map((e) => [e.seq, e.source])).toEqual([[1, 'ai'], [2, 'ai'], [3, 'fallback']])
+    expect(events[2].fallbackReason).toBe('ungrounded_or_malformed')
+  })
+
+  it('uses a labelled deterministic line after malformed Groq JSON and a rate-limited alternate', async () => {
+    const ai = { generateText: vi.fn().mockResolvedValueOnce({ ok: true, provider: 'groq', text: 'broken' })
+      .mockResolvedValueOnce({ ok: false, reason: 'rate_limited' }) }
+    const publish = vi.fn()
+    const queue = createCommentaryQueue({ ai, publish, env: { OPENROUTER_API_KEY: 'configured' } })
+    queue.enqueue(ball(1))
+    await queue.flush()
+    expect(ai.generateText).toHaveBeenCalledTimes(2)
+    expect(publish).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      source: 'fallback', fallbackReason: 'groq_validation_openrouter_rate_limited',
+    }))
   })
 
   it('batches stored deliveries and maps reordered provider results back by sequence', async () => {

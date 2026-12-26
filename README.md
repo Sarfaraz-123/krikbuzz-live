@@ -21,7 +21,7 @@ The hackathon brief asks for a mobile-first cricket experience that fans can kee
 | Status | What is present |
 | --- | --- |
 | Implemented | Backend health, auth, match reads, scorecards, predictions, leaderboard, and moderated match chat; per-user chat rate limiting; same-server WebSocket broadcasting and ordered delivery replay; persisted match results and automatic cycle transition; API-backed match listing and detail; sequence-aware score, scorecard, delivery, and chat synchronization; reconnect recovery; responsive Midnight Teal UI with compact traditional scorecard tables and innings/cycle summaries. |
-| Automated checks | Phase 5.9 on 26 December 2026 passed all 215 backend tests across 20 files and 100 frontend tests across 7 files on Windows. Both same-origin and split HTTPS/WSS client builds passed. Locked Oxlint 1.99 passed for the client and server with warnings treated as errors. |
+| Automated checks | Phase 5.10 passed all 220 backend tests across 20 files and 100 frontend tests across 7 files on Windows. The production client build and both lint checks passed. |
 | Day 3 / Phase 3.8 | Prediction, leaderboard, fan chat, shared JWT session handling, and admin moderation integration are implemented. Automated suites and controlled live-database verifications pass; temporary prediction verification covers two innings and a new cycle. Browser-level cross-panel session and viewport checks remain outstanding. |
 | Day 4 / Phase 4.1 | Reusable free-only Groq/OpenRouter/Gemini AI service, provider configuration, sanitized catalog verification, bounded retries/cooldowns, and focused tests are implemented. |
 | Day 4 / Phase 4.2 | Non-blocking, bounded per-delivery commentary generation is wired after commit and score broadcast. Groq is primary, OpenRouter is fallback, and unsafe or failed generations use deterministic stored-data commentary. |
@@ -33,6 +33,7 @@ The hackathon brief asks for a mobile-first cricket experience that fans can kee
 | Phase 5.3.1 | **Strict timing targets missed.** In [ten minutes with 50 local clients](docs/phase-5.3.1.md), all 14,450 receipts arrived in order. Three of 286 active intervals exceeded three seconds. Four of 289 deliveries took over one second to reach clients. |
 | Day 5 / Phases 5.4–5.8 | [Local mixed load and restart results](#day-5-mixed-load-and-restart-checks) use an isolated database and delayed provider failures. Final performance acceptance requires a deployed run. |
 | Day 5 / Phase 5.9 | [Production preparation](#production-deployment) verified locally and with read-only Supabase checks. Hosting, public origins, browser tests and deployed timing acceptance are pending. |
+| Day 5 / Phase 5.10 | [Live commentary verification](#phase-510-live-commentary-verification) found 30 verified Groq lines across 30 consecutive deliveries using eight free requests. This was a short, single-client check. |
 | Phase 2.6 status | Remains open. Sustained cadence, public-network latency and browser checks across all requested viewports still need verification. |
 | Fixtures | Contract-shaped examples remain under `client/src/data/fixtures.js` for tests. The normal app does not fall back to fixtures when the backend is unavailable. |
 | Manual checks reported by the project owner | Before this UI pass, live score/scorecard updates, innings transition, chase metrics, match result, automatic cycle restart, WebSocket reconnect, missed-delivery replay, outage recovery, and mobile responsiveness were reported working locally. |
@@ -309,8 +310,8 @@ Copy the root `.env.example` to `server/.env` only if `server/.env` does not alr
 | `AI_COMMENTARY_OPENROUTER_MODEL` | No | OpenRouter free fallback model for commentary, default `openrouter/free`. |
 | `AI_REQUEST_QUEUE_CAPACITY` | No | Shared waiting-job capacity for interactive Q&A, live commentary and innings summaries, default 32 (capped at 256). |
 | `AI_REQUEST_QUEUE_WAIT_MS` | No | Maximum time a queued AI request waits before receiving a safe failure/fallback, default 12000 ms (capped at 60000). |
-| `AI_COMMENTARY_BATCH_SIZE` | No | Maximum deliveries per AI request, default 3 (bounded to 1–20). |
-| `AI_COMMENTARY_FLUSH_MS` | No | Maximum queue wait before a partial batch is generated, default 1000 ms (bounded to 0–30000). |
+| `AI_COMMENTARY_BATCH_SIZE` | No | Maximum deliveries per AI request, default 4 (bounded to 1–20). |
+| `AI_COMMENTARY_FLUSH_MS` | No | Partial batch deadline, default 6500 ms (bounded to 0–30000). Provider and queue delays are additional. |
 | `AI_COMMENTARY_CONCURRENCY` | No | Concurrent AI batches, default 1 (bounded to 1–8). |
 | `AI_COMMENTARY_QUEUE_CAPACITY` | No | Pending plus in-flight delivery capacity, default 100 (bounded to 1–5000); overflow immediately uses a deterministic line. |
 | `AI_COMMENTARY_RECOVERY_LIMIT` | No | Maximum unfinished deliveries in each recovery page. Defaults to 6 and is capped at 24. Restart scans process one page at a time through the initial sequence watermark. |
@@ -340,8 +341,35 @@ When diagnostics are enabled, the backend writes sanitized JSONL records to `ser
 - **Startup and access.** An isolated TLS database accepted all four migrations. A repeated deploy had nothing to apply. A production-mode Windows smoke test verified dynamic ports, exact health JSON, allowed and denied browser origins, ten ordered socket deliveries, duplicate admin start rejection and a second process refused on another port. The SIGTERM handler was invoked through a test hook on Windows. The socket closed with 1001, the process exited cleanly and restart continued at the next sequence. Linux service management and public TLS still require a host check.
 - **Existing Supabase project.** Four migration checksums matched, Prisma reported current and the persisted `demo` state passed the read-only preflight with temporary production settings. Two TLS sessions confirmed exclusion and handoff using a separate temporary advisory key. No Supabase records or migration history changed. The local JWT is set. The deployment still needs its own secret, real browser origin and production settings.
 - **Fresh mixed regression.** In 99 seconds with isolated local PostgreSQL and delayed AI stubs, 50 clients received all 2,100 receipts for 42 deliveries alongside 701 HTTP requests. There were zero sequence errors, duplicates, transaction failures or threshold violations. Active intervals averaged 2,009.63 ms and peaked at 2,050.73 ms. P95 was 40.36 ms to commit, 24.51 ms from commit to receipt and 66.54 ms overall. Ten missed deliveries replayed in order. Shutdown left zero database sessions.
-- **Commentary.** The [fallback investigation](docs/deployment.md#commentary-fallback-investigation) traced 253 of 289 earlier lines to validation, response format and provider failures. A reproducible rejection of valid dot-ball wording was fixed. No live AI requests were made in this phase. The previous 87.54% fallback rate has yet to be remeasured.
+- **Commentary.** The [fallback investigation](docs/deployment.md#commentary-fallback-investigation) traced 253 of 289 earlier lines to validation, response format and provider failures. A reproducible rejection of valid dot-ball wording was fixed. Phase 5.9 made no live AI requests. Phase 5.10 below measured the revised pipeline.
 - **Performance.** The earlier remote-database run missed three active cadence targets and four one-second delivery targets. Windows checks used a portable Node installation. Free VM availability, idle reclamation, database latency, provider limits and public browser performance remain deployment risks. Strict acceptance is open.
+
+## Phase 5.10 live commentary verification
+
+On 26 December 2026, one locked simulator appended 30 real `demo` deliveries (18,881–18,910) on Supabase. One loopback WebSocket client received all scores and commentary updates. The verifier matched every AI line to returned provider text by sequence, checked the stored players and outcome, and compared the persisted record with the socket frame. All 30 passed, including ten dots, two wickets and one wide. No score gaps, duplicates, transaction retries or pending rows were observed.
+
+| Live evidence | AI lines | Deterministic fallback |
+| --- | ---: | ---: |
+| Phase 5.3.1, 289 deliveries, 50 clients | 36 (12.46%) | 253 (87.54%) |
+| Phase 5.10, 30 deliveries, one client | 30 (100%) | 0 (0%) |
+
+Groq completed eight requests (seven batches of four, one of two) with zero failures, rate limits, timeouts or rejected lines. OpenRouter was unnecessary and its fallback path was tested with mocks. Gemini received zero requests. Wording was repetitive. The sample sizes, clients and quota windows differ, so these runs cannot establish a sustained success rate.
+
+| Timing in ms | Average | P95 | Maximum |
+| --- | ---: | ---: | ---: |
+| Active commit interval (29 intervals, no cycle pauses) | 1,982.30 | 2,051.04 | 2,087.67 |
+| Generation to commit acknowledgement | 180.68 | 261.85 | 369.54 |
+| Commit acknowledgement to score broadcast | 0.51 | 1.01 | 2.41 |
+| Generation to score broadcast | 181.19 | 262.24 | 371.95 |
+| Generation to score receipt | 183.47 | 267.09 | 374.37 |
+| Commit acknowledgement to commentary generation | 3,806.05 | 6,827.08 | 6,971.85 |
+| Commit acknowledgement to persisted commentary receipt | 4,217.20 | 6,981.98 | 7,132.69 |
+
+Every score was broadcast before its commentary. Live requests completed between score updates. A separate fake-clock simulator regression held a four-ball provider request open while the fifth delivery committed and published on its two-second schedule. The earlier deployed-performance risks remain open.
+
+At two-second pacing, the old one-second timer flushed every single delivery in a controlled fast-provider test. Four-ball batching with a 6,500 ms partial deadline reduced 30 requests to eight. The tradeoff is additional commentary delay. [Groq's free-plan limits](https://console.groq.com/docs/rate-limits) include daily caps and token limits shared with other AI work. The service still needs deterministic fallback for continuous play.
+
+To repeat only when quota permits, stop other simulators and use the development configuration in `server/` with both provider keys. Ensure `AI_COMMENTARY_BATCH_SIZE=4`, `AI_COMMENTARY_FLUSH_MS=6500` and `AI_COMMENTARY_CONCURRENCY=1`. Existing environment files override defaults. Run `npm.cmd run verify:commentary-live -- --live` on Windows. This command **appends 30 deliveries to the configured database and spends free provider quota**. It waits for the final partial batch normally and writes sanitized timing diagnostics under ignored `server/logs/`.
 
 ## Free AI provider foundation
 
@@ -351,9 +379,9 @@ For general future AI calls, select the provider with `AI_PROVIDER` and its exac
 
 ### Phase 4.2 commentary pipeline
 
-After a persisted ball transaction commits, the existing score event is broadcast first. A microtask then enqueues the serialized event into an in-process bounded queue; the simulator does not await queueing or generation, and generation runs outside database transactions. Queue defaults are batches of 3, 1000 ms flush timeout, 1 concurrent batch, and 100 queued/in-flight deliveries. All are configurable through the `AI_COMMENTARY_*` variables above.
+After a persisted ball transaction commits, the existing score event is broadcast first. A microtask then enqueues the serialized event into a bounded queue. The simulator never awaits generation. Defaults are four deliveries per batch, a 6,500 ms partial batch deadline, one concurrent batch and 100 queued or in-flight deliveries. The `AI_COMMENTARY_*` variables above configure these limits.
 
-Each prompt contains only that batch's stored ball fields: match/cycle/innings/sequence, over and ball, batter/bowler, bat runs, extras/type, wicket/legal flags, and persisted innings totals. The provider must return a JSON object with exactly one line keyed to each `seq`. The service rejects duplicate/unknown sequence mappings, falls back for missing/malformed output, and validates generated text against the recorded run/extras/wicket outcome. Numeric scores, names other than the event's batter/bowler, shot/direction claims, and unsupported dismissal wording fail validation. Provider outages, quota/cooldown, invalid results, and queue overflow produce deterministic commentary from the persisted fields with a distinct `fallbackReason`.
+The prompt includes sequence, player names, bat runs, extra count and type, wicket flag and innings runs. [Groq structured output](https://console.groq.com/docs/structured-outputs) requests a JSON object with one line per `seq`. Local checks reject duplicate or unknown sequence mappings and validate names, runs, extras and wickets. If Groq returns a partially invalid batch, the service keeps the valid lines and requests only the rejected deliveries once from free OpenRouter. If Groq is unavailable, OpenRouter receives the batch. The same factual checks apply to either provider. Unresolved deliveries receive a deterministic line labelled with a `fallbackReason`.
 
 Validated AI results and deterministic fallback results are published on a separate in-process `commentaryBus` as `{ type: "commentary", matchId, seq, cycle, innings, over, ball, text, source, fallbackReason, createdAt }`. The persistence subscriber writes `Ball.commentary` and source metadata with an idempotent guarded update; it emits a WebSocket event only after the write succeeds. On startup, recovery takes a persisted sequence high-water mark, then scans unfinished balls in ascending bounded pages (default six rows per page). It drains generation and persistence for each page before reading the next, so restart backlog does not create an unbounded in-memory queue or delay simulator startup. Periodic recovery retries database persistence failures.
 

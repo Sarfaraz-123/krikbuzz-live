@@ -1,8 +1,26 @@
 import { aiCoordinator } from './aiCoordinator.js'
 import { publishCommentary } from './commentaryBus.js'
 
-const DEFAULTS = Object.freeze({ batchSize: 3, flushMs: 1_000, concurrency: 1, capacity: 100 })
+// Four balls span six seconds at normal pace. Allow a little scheduling jitter.
+const DEFAULTS = Object.freeze({ batchSize: 4, flushMs: 6_500, concurrency: 1, capacity: 100 })
 const MAXIMUMS = Object.freeze({ batchSize: 20, flushMs: 30_000, concurrency: 8, capacity: 5_000 })
+
+const commentarySchema = {
+  name: 'delivery_commentary',
+  strict: true,
+  schema: {
+    type: 'object', additionalProperties: false, required: ['commentaries'],
+    properties: {
+      commentaries: {
+        type: 'array',
+        items: {
+          type: 'object', additionalProperties: false, required: ['seq', 'text'],
+          properties: { seq: { type: 'integer' }, text: { type: 'string' } },
+        },
+      },
+    },
+  },
+}
 
 function boundedInt(value, fallback, max) {
   const parsed = Number.parseInt(value, 10)
@@ -18,6 +36,15 @@ export function readCommentaryQueueConfig(env = process.env) {
   }
 }
 
+function requestOpenRouter(ai, env, request) {
+  return ai.generateText({
+    ...request,
+    provider: 'openrouter',
+    model: env.AI_COMMENTARY_OPENROUTER_MODEL || 'openrouter/free',
+    priority: 'normal',
+  })
+}
+
 export function createCommentaryGenerator({ ai = aiCoordinator, env = process.env } = {}) {
   return async function generateCommentaryBatch(request) {
     let primary
@@ -26,6 +53,7 @@ export function createCommentaryGenerator({ ai = aiCoordinator, env = process.en
         ...request,
         provider: 'groq',
         model: env.AI_COMMENTARY_GROQ_MODEL || 'openai/gpt-oss-20b',
+        responseSchema: commentarySchema,
         priority: 'normal',
       })
     } catch {
@@ -34,12 +62,7 @@ export function createCommentaryGenerator({ ai = aiCoordinator, env = process.en
     if (primary?.ok || !env.OPENROUTER_API_KEY) return primary
 
     try {
-      const fallback = await ai.generateText({
-        ...request,
-        provider: 'openrouter',
-        model: env.AI_COMMENTARY_OPENROUTER_MODEL || 'openrouter/free',
-        priority: 'normal',
-      })
+      const fallback = await requestOpenRouter(ai, env, request)
       if (fallback?.ok) return fallback
       return { ok: false, reason: `groq_${primary.reason ?? 'failed'}_openrouter_${fallback?.reason ?? 'failed'}` }
     } catch {
@@ -129,7 +152,7 @@ function outcomeTokens(delivery) {
   return tokens
 }
 
-function isGroundedCommentary(text, delivery) {
+export function isGroundedCommentary(text, delivery) {
   if (typeof text !== 'string') return false
   const line = text.trim()
   if (!line || line.length > 180 || /[\r\n\d]/.test(line) || /\b(?:single|one)\s+runs\b/i.test(line)) return false
@@ -148,7 +171,8 @@ function isGroundedCommentary(text, delivery) {
     if (describesExtras ? value !== delivery.extras : value !== delivery.batRuns) return false
   }
   if (delivery.extraType === 'wide' && !words.includes('wide')) return false
-  if (delivery.extraType === 'no_ball' && !words.some((word) => word === 'no-ball' || word === 'no')) return false
+  if (delivery.extraType === 'no_ball' && !words.some((word, i) => word === 'no-ball' || (word === 'no' && words[i + 1] === 'ball'))) return false
+  if ((delivery.extras || delivery.isWicket) && words.includes('dot')) return false
   if (delivery.extras > 0) {
     const extraCount = words.some((word, index) => {
       const value = runValueWords.get(word)
@@ -205,19 +229,30 @@ export function deterministicCommentary(delivery, fallbackReason) {
 }
 
 function commentaryPrompt(deliveries) {
+  const facts = deliveries.map(({ seq, batsman, bowler, batRuns, extras, extraType, isWicket, totalRuns }) =>
+    ({ seq, batsman, bowler, batRuns, extras, extraType, isWicket, totalRuns }))
   return [
-    'Write one natural, concise, plain-text cricket commentary sentence for each delivery in this JSON input.',
-    'Use full player names. For a legal scoreless non-wicket delivery use "[batter] faces a dot ball from [bowler]." For runs use "[batter] scores two runs off [bowler]." Substitute the exact recorded run count in words.',
-    'Use the recorded batter and bowler names, then describe the exact bat runs and, when present, the exact extras and extra type. Mention a wicket only when isWicket is true; never guess how the batter was dismissed.',
-    'Use correct cricket phrasing and singular/plural grammar. Avoid bare labels such as "Four runs" and incorrect phrases such as "Single runs"; name the batter and bowler in every line.',
-    'Use only supplied fields. Never invent aggregate scores, teams, shot types or directions, fielding positions, fielders, bowling speed, match context, dismissal details, or any other absent fact.',
-    'Do not include digits or aggregate scores. For extras, state the exact extras count and recorded type. For a wicket, say only that a wicket falls unless the supplied data supports more.',
-    'Return exactly one JSON object: {"commentaries":[{"seq":integer,"text":"one line"}]}. Include each supplied seq exactly once, unchanged, with no additional fields or prose.',
-    `Deliveries: ${JSON.stringify(deliveries)}`,
+    'Write one short cricket sentence per delivery. Use both full names unchanged. Spell numbers in words.',
+    'Use batRuns only for scoring: e.g. "Batter scores two runs off Bowler." For a legal scoreless non-wicket use "Batter faces a dot ball from Bowler."',
+    'Include the exact extras and extra type when present, e.g. "Bowler concedes a wide to Batter worth one extra." For no_ball write no-ball. Include any runs off the bat separately.',
+    'Only for isWicket true mention a wicket falls, e.g. "Bowler bowls to Batter, a wicket falls." Avoid bare labels such as "Four runs".',
+    'Never invent aggregate scores, teams, shot types or directions, dismissal details or other facts. No digits in text.',
+    'Return only {"commentaries":[{"seq":integer,"text":"one sentence"}]} with each input seq exactly once.',
+    `Deliveries: ${JSON.stringify(facts)}`,
   ].join('\n')
 }
 
-function parseCommentaries(text, deliveries) {
+function commentaryRequest(deliveries) {
+  return {
+    system: 'You are a cricket commentator. Ground every line strictly in the supplied stored delivery fields.',
+    prompt: commentaryPrompt(deliveries),
+    maxTokens: Math.min(2_048, Math.max(512, deliveries.length * 160)),
+    reasoningEffort: 'low',
+    temperature: 0.15,
+  }
+}
+
+export function parseCommentaries(text, deliveries) {
   let parsed
   try { parsed = JSON.parse(text) } catch { return deliveries.map((delivery) => deterministicCommentary(delivery, 'malformed_response')) }
   if (!Array.isArray(parsed?.commentaries)) return deliveries.map((delivery) => deterministicCommentary(delivery, 'malformed_response'))
@@ -316,25 +351,43 @@ export function createCommentaryQueue({
     const deliveries = batch.map(({ delivery }) => delivery)
     let generated
     try {
-      generated = await generate({
-        system: 'You are a cricket commentator. Ground every line strictly in the supplied stored delivery fields.',
-        prompt: commentaryPrompt(deliveries),
-        maxTokens: Math.min(2_048, Math.max(512, deliveries.length * 160)),
-        reasoningEffort: 'low',
-        temperature: 0.15,
-      })
+      generated = await generate(commentaryRequest(deliveries))
     } catch {
       generated = { ok: false, reason: 'provider_error' }
     }
     const results = generated?.ok
       ? parseCommentaries(generated.text, deliveries)
       : deliveries.map((delivery) => deterministicCommentary(delivery, generated?.reason ?? 'provider_error'))
+    // A successful HTTP response can contain an invalid line. Keep good lines
+    // and give only the rejected deliveries one free alternate-provider pass.
+    const rejected = deliveries.filter((_, index) => results[index].source === 'fallback')
+    if (rejected.length && generated?.ok && generated.provider === 'groq' && env.OPENROUTER_API_KEY) {
+      let alternate
+      try {
+        alternate = await requestOpenRouter(ai, env, commentaryRequest(rejected))
+      } catch {
+        alternate = { ok: false, reason: 'provider_error' }
+      }
+      const replacements = alternate?.ok
+        ? parseCommentaries(alternate.text, rejected)
+        : rejected.map((delivery) => deterministicCommentary(delivery, 'groq_validation_openrouter_' + (alternate?.reason || 'failed')))
+      let next = 0
+      for (const [i, result] of results.entries()) {
+        if (result.source === 'fallback') results[i] = replacements[next++]
+      }
+    }
     results.forEach(safePublish)
   }
 
   function pump() {
     while (active.size < config.concurrency && pending.length > 0 && (flushRequested || pending.length >= config.batchSize)) {
       const batch = pending.splice(0, Math.min(config.batchSize, pending.length))
+      // A full batch owns its old deadline. A new arrival during inference
+      // needs its own timer, even when the previous request is still active.
+      if (pending.length === 0) {
+        clearFlushTimer()
+        flushRequested = false
+      }
       activeDeliveries += batch.length
       const task = generateBatch(batch).catch(() => batch.forEach(({ delivery }) => enqueueFallback(delivery, 'provider_error'))).finally(() => {
         for (const { delivery } of batch) queuedKeys.delete(`${delivery.matchId}:${delivery.seq}`)

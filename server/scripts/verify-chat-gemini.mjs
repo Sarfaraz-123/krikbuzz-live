@@ -11,6 +11,9 @@ if (!process.env.GEMINI_API_KEY) {
   console.log(JSON.stringify({ result: 'skipped', reason: 'GEMINI_API_KEY is not configured' }))
   process.exit(0)
 }
+if (process.env.NODE_ENV !== 'test' || new URL(process.env.DATABASE_URL).hostname !== '127.0.0.1') {
+  throw new Error('Use a dedicated loopback test database and NODE_ENV=test')
+}
 if (!process.env.JWT_SECRET) throw new Error('JWT_SECRET must be configured for live Gemini verification')
 
 const prisma = getPrismaClient()

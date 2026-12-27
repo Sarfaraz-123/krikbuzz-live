@@ -9,7 +9,7 @@ export function NotFoundPage() {
         title="Page not found"
         action={<Link className="back-link" to="/matches">Return to matches</Link>}
       >
-        This page is outside the current match-centre preview.
+        We couldn’t find that page.
       </MessagePanel>
     </main>
   )

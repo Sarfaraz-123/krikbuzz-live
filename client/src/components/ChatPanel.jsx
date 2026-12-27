@@ -1,16 +1,17 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { LockKeyhole, MessageCircle, Send } from 'lucide-react'
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { LockKeyhole, MessageCircle } from 'lucide-react'
 import { api } from '../lib/api.js'
 import { clearAuthSession, saveAuthSession, useAuthSession } from '../lib/authSession.js'
-import { mergeChatMessages, recoverMissedChatMessages } from '../lib/chat.js'
+import { ChatComposer } from './ChatComposer.jsx'
+import { chatPosition, mergeChatMessages, recoverMissedChatMessages } from '../lib/chat.js'
 
 const CHAT_PAGE_SIZE = 50
-const CHAT_MESSAGE_LIMIT = 500
+const timeFormatter = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' })
 
 function formatMessageTime(value) {
   const date = new Date(value)
   if (!Number.isFinite(date.getTime())) return 'Time unavailable'
-  return new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' }).format(date)
+  return timeFormatter.format(date)
 }
 
 function connectionLabel(status) {
@@ -19,17 +20,13 @@ function connectionLabel(status) {
   return 'Disconnected'
 }
 
-export function ChatPanel({ matchId, status = 'disconnected', syncVersion = 0, session: matchSession, apiClient = api }) {
+export const ChatPanel = memo(function ChatPanel({ matchId, status = 'disconnected', syncVersion = 0, session: matchSession, apiClient = api }) {
   const [authSession, setAuthSession] = useAuthSession()
   const [messages, setMessages] = useState([])
   const [initialLoading, setInitialLoading] = useState(true)
   const [historyError, setHistoryError] = useState('')
   const [hasOlder, setHasOlder] = useState(false)
   const [olderLoading, setOlderLoading] = useState(false)
-  const [text, setText] = useState('')
-  const [sending, setSending] = useState(false)
-  const [sendError, setSendError] = useState('')
-  const [sendSuccess, setSendSuccess] = useState('')
   const [pendingMessages, setPendingMessages] = useState([])
   const [moderationLoading, setModerationLoading] = useState(false)
   const [moderationLoadedKey, setModerationLoadedKey] = useState(null)
@@ -51,33 +48,77 @@ export function ChatPanel({ matchId, status = 'disconnected', syncVersion = 0, s
   const expandedHistoryRef = useRef(false)
   const lastSyncVersionRef = useRef(0)
 
-  const acceptMessages = useCallback((incoming) => {
+  const historyRef = useRef(null)
+  const anchorRef = useRef(null)
+  const recoveryRef = useRef(null)
+  const expire = useCallback(() => {
+    clearAuthSession()
+    setAuthSession(null)
+    setAuthError('Your session expired. Sign in again to continue.')
+  }, [setAuthSession])
+
+  const acceptMessages = useCallback((incoming, older = false) => {
     if (!incoming.length) return
-    for (const message of incoming) cursorRef.current = Math.max(cursorRef.current, message.id)
-    setMessages((current) => {
-      const next = mergeChatMessages(current, incoming, expandedHistoryRef.current ? Infinity : 300)
-      latestMessagesRef.current = next
-      return next
+    const current = latestMessagesRef.current
+    const next = mergeChatMessages(current, incoming, expandedHistoryRef.current ? Infinity : 300)
+    if (next === current) return
+    const list = historyRef.current
+    if (list && !anchorRef.current) {
+      const nearEnd = list.scrollHeight - list.scrollTop - list.clientHeight < 48
+      const first = list.querySelector('article')
+      anchorRef.current = older && first
+        ? { first, top: first.getBoundingClientRect().top }
+        : { follow: nearEnd || !current.length || !list.clientHeight }
+    }
+    if (current.length + incoming.length > 300 && !expandedHistoryRef.current) setHasOlder(true)
+    latestMessagesRef.current = next
+    setMessages(next)
+  }, [])
+
+  useLayoutEffect(() => {
+    const list = historyRef.current
+    const anchor = anchorRef.current
+    anchorRef.current = null
+    if (!list) return
+    if (anchor?.follow) list.scrollTop = list.scrollHeight
+    else if (anchor?.first?.isConnected) list.scrollTop += anchor.first.getBoundingClientRect().top - anchor.top
+  }, [messages])
+
+  useEffect(() => {
+    const list = historyRef.current
+    if (!list || typeof ResizeObserver === 'undefined') return undefined
+    let visible = Boolean(list.clientHeight)
+    const observer = new ResizeObserver(() => {
+      if (!visible && list.clientHeight) list.scrollTop = list.scrollHeight
+      visible = Boolean(list.clientHeight)
     })
+    observer.observe(list)
+    return () => observer.disconnect()
   }, [])
 
   useEffect(() => {
-    let active = true
     const controller = new AbortController()
-    const initial = apiClient.getChatMessages(matchId, { limit: CHAT_PAGE_SIZE, signal: controller.signal })
-    initialRequestRef.current = initial
-    initial.then((page) => {
-      if (!active) return
-      acceptMessages(page.messages)
-      setHasOlder(page.hasMore)
-      setHistoryError('')
-    }).catch((error) => {
-      if (active && error?.name !== 'AbortError') setHistoryError(error.message || 'Chat history could not be loaded.')
-    }).finally(() => {
-      if (active) setInitialLoading(false)
-    })
-    return () => { active = false; controller.abort() }
+    const { signal } = controller
+    initialRequestRef.current = apiClient.getChatMessages(matchId, { published: true, limit: CHAT_PAGE_SIZE, signal })
+      .then(page => {
+        if (signal.aborted) return
+        cursorRef.current = chatPosition(page.messages.at(-1) ?? { id: 0 })
+        acceptMessages(page.messages)
+        setHasOlder(page.hasMore)
+        setHistoryError('')
+      }).catch(() => {
+        if (!signal.aborted) setHistoryError('Chat history could not be loaded.')
+      }).finally(() => {
+        if (!signal.aborted) setInitialLoading(false)
+      })
+    return () => { controller.abort(); recoveryRef.current?.abort() }
   }, [acceptMessages, apiClient, matchId])
+
+  useEffect(() => {
+    if (!moderationSuccess) return undefined
+    const timer = setTimeout(() => setModerationSuccess(''), 3000)
+    return () => clearTimeout(timer)
+  }, [moderationSuccess])
 
   useEffect(() => {
     let active = true
@@ -98,7 +139,7 @@ export function ChatPanel({ matchId, status = 'disconnected', syncVersion = 0, s
           setAuthSession(null)
           setAuthError('Your moderator session expired. Sign in again to review messages.')
         }
-        setModerationError(error.message || 'Pending messages could not be loaded.')
+        setModerationError('Pending messages could not be loaded.')
       })
       .finally(() => { if (active) setModerationLoadedKey(moderationRequestKey) })
     return () => { active = false }
@@ -112,12 +153,26 @@ export function ChatPanel({ matchId, status = 'disconnected', syncVersion = 0, s
   }, [acceptMessages, matchId, matchSession])
 
   const recoverMissedMessages = useCallback(async () => {
+    recoveryRef.current?.abort()
+    const controller = new AbortController()
+    recoveryRef.current = controller
+    const { signal } = controller
     try {
-      await initialRequestRef.current?.catch(() => {})
-      await recoverMissedChatMessages({ apiClient, matchId, afterId: cursorRef.current, onMessages: acceptMessages })
-      setHistoryError('')
-    } catch (error) {
-      setHistoryError(error.message || 'Missed chat messages could not be recovered.')
+      await initialRequestRef.current
+      if (signal.aborted) return
+      // Only complete REST pages advance this cursor. A newer socket frame
+      // can arrive before the missed page or before an old post is approved.
+      await recoverMissedChatMessages({
+        apiClient, matchId, afterId: cursorRef.current, published: true, signal,
+        onMessages: page => {
+          if (signal.aborted) return
+          acceptMessages(page)
+          cursorRef.current = chatPosition(page.at(-1))
+        },
+      })
+      if (!signal.aborted) setHistoryError('')
+    } catch {
+      if (!signal.aborted) setHistoryError('Missed chat messages could not be recovered.')
     }
   }, [acceptMessages, apiClient, matchId])
 
@@ -128,17 +183,17 @@ export function ChatPanel({ matchId, status = 'disconnected', syncVersion = 0, s
   }, [recoverMissedMessages, syncVersion])
 
   async function loadOlder() {
-    const oldestId = latestMessagesRef.current[0]?.id
+    const oldestId = latestMessagesRef.current.length && chatPosition(latestMessagesRef.current[0])
     if (!oldestId || olderLoading) return
     setOlderLoading(true)
     setHistoryError('')
     try {
-      const page = await apiClient.getChatMessages(matchId, { beforeId: oldestId, limit: CHAT_PAGE_SIZE })
+      const page = await apiClient.getChatMessages(matchId, { beforeId: oldestId, limit: CHAT_PAGE_SIZE, published: true })
       expandedHistoryRef.current = true
-      acceptMessages(page.messages)
+      acceptMessages(page.messages, true)
       setHasOlder(page.hasMore)
-    } catch (error) {
-      setHistoryError(error.message || 'Older chat messages could not be loaded.')
+    } catch {
+      setHistoryError('Older chat messages could not be loaded.')
     } finally {
       setOlderLoading(false)
     }
@@ -165,41 +220,9 @@ export function ChatPanel({ matchId, status = 'disconnected', syncVersion = 0, s
       setAuthSession(next)
       setAuthError('')
     } catch (error) {
-      setAuthError(error.message || 'Authentication failed. Try again.')
+      setAuthError(error.status === 409 ? 'This email is already registered.' : 'Authentication failed. Check your details and try again.')
     } finally {
       setAuthBusy(false)
-    }
-  }
-
-  async function sendMessage(event) {
-    event.preventDefault()
-    const messageText = text.trim()
-    if (!authSession?.token || authSession.user.role !== 'fan' || !messageText || sending) return
-    setSending(true)
-    setSendError('')
-    setSendSuccess('')
-    try {
-      const message = await apiClient.sendChatMessage(matchId, messageText, authSession.token)
-      setText('')
-      if (message.moderationStatus === 'approved') {
-        acceptMessages([message])
-        setSendSuccess('Message sent.')
-      } else {
-        setSendSuccess('Message sent for moderator review.')
-      }
-    } catch (error) {
-      if (error?.status === 401) {
-        clearAuthSession()
-        setAuthSession(null)
-        setSendError('Your session expired. Sign in again to send a message.')
-      } else if (error?.status === 429) {
-        const wait = error.retryAfterSeconds ? ` Try again in ${error.retryAfterSeconds} seconds.` : ' Please try again shortly.'
-        setSendError(`You are sending messages too quickly.${wait}`)
-      } else {
-        setSendError(error.message || 'Message could not be sent. Please try again.')
-      }
-    } finally {
-      setSending(false)
     }
   }
 
@@ -213,7 +236,8 @@ export function ChatPanel({ matchId, status = 'disconnected', syncVersion = 0, s
       setPendingMessages((current) => [...page.messages, ...current.filter((message) => message.id >= beforeId)])
       setModerationHasOlder(page.hasMore)
     } catch (error) {
-      setModerationError(error.message || 'Older pending messages could not be loaded.')
+      if (error.status === 401) expire()
+      setModerationError('Older pending messages could not be loaded.')
     } finally {
       setModerationLoading(false)
     }
@@ -235,7 +259,7 @@ export function ChatPanel({ matchId, status = 'disconnected', syncVersion = 0, s
         setAuthSession(null)
         setAuthError('Your moderator session expired. Sign in again to review messages.')
       }
-      setModerationError(error.message || 'Moderation action failed.')
+      setModerationError(error.status === 409 ? 'Another moderator already reviewed this message.' : 'Moderation action failed.')
       if (error?.status === 409) setModerationRefresh((value) => value + 1)
     } finally {
       setModerationBusyId(null)
@@ -250,7 +274,7 @@ export function ChatPanel({ matchId, status = 'disconnected', syncVersion = 0, s
       </div>
       {status !== 'connected' && <p className="chat-connection-note" role="status">Live chat is reconnecting. Persisted messages will be recovered automatically.</p>}
 
-      <div className="chat-history" aria-live="polite" aria-label="Match chat messages">
+      <div ref={historyRef} className="chat-history" role="log" tabIndex={0} aria-live="polite" aria-label="Match chat messages">
         {hasOlder && <button className="chat-load-older" type="button" disabled={olderLoading || initialLoading} onClick={loadOlder}>{olderLoading ? 'Loading older messages…' : 'Load older messages'}</button>}
         {initialLoading && messages.length === 0 && <p className="chat-state" role="status">Loading chat…</p>}
         {!initialLoading && !historyError && messages.length === 0 && <p className="chat-state">No messages yet. Start the match conversation.</p>}
@@ -261,11 +285,10 @@ export function ChatPanel({ matchId, status = 'disconnected', syncVersion = 0, s
       </div>
       {historyError && <p className="chat-error" role="status">{historyError} <button type="button" onClick={() => void recoverMissedMessages()}>Retry</button></p>}
 
-      {authSession?.user?.role === 'fan' ? <form className="chat-compose" onSubmit={sendMessage}>
-        <label className="sr-only" htmlFor="match-chat-message">Your message</label>
-        <textarea id="match-chat-message" value={text} maxLength={CHAT_MESSAGE_LIMIT} rows={2} placeholder="Share a thought about the match…" onChange={(event) => { const value = event.target.value; setText(value); setSendError(value.length > 0 && !value.trim() ? 'Message cannot be blank.' : ''); setSendSuccess('') }} />
-        <div className="chat-compose-footer"><span>{text.length}/{CHAT_MESSAGE_LIMIT}</span><button type="submit" disabled={sending || !text.trim()}><Send size={14} aria-hidden="true" /> {sending ? 'Sending…' : 'Send'}</button></div>
-      </form> : authSession?.user?.role === 'admin' ? <section className="chat-moderation" aria-labelledby="chat-moderation-heading">
+      {authSession?.user?.role === 'fan' ? <ChatComposer
+        key={`${matchId}:${authSession.user.id}`} matchId={matchId} account={authSession}
+        apiClient={apiClient} acceptMessages={acceptMessages} recover={recoverMissedMessages} expire={expire}
+      /> : authSession?.user?.role === 'admin' ? <section className="chat-moderation" aria-labelledby="chat-moderation-heading">
         <div className="chat-moderation-heading"><h3 id="chat-moderation-heading">Pending messages</h3><button type="button" onClick={() => setModerationRefresh((value) => value + 1)} disabled={moderationQueueLoading || moderationLoading}>Refresh</button></div>
         {moderationQueueLoading && pendingMessages.length === 0 && <p className="chat-state" role="status">Loading pending messages…</p>}
         {!moderationQueueLoading && !moderationLoading && !moderationError && pendingMessages.length === 0 && <p className="chat-state">No messages are waiting for review.</p>}
@@ -294,9 +317,7 @@ export function ChatPanel({ matchId, status = 'disconnected', syncVersion = 0, s
         </form>
       </details>}
       {authError && <p className="chat-error" role="alert">{authError}</p>}
-      {sendError && <p className="chat-error" role="alert">{sendError}</p>}
-      {sendSuccess && <p className="chat-success" role="status">{sendSuccess}</p>}
       {['fan', 'admin'].includes(authSession?.user?.role) && <button className="chat-signout" type="button" onClick={() => { clearAuthSession(); setAuthSession(null) }}>Sign out</button>}
     </section>
   )
-}
+})

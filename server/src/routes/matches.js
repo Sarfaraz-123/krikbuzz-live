@@ -1,10 +1,11 @@
+import { Prisma } from '@prisma/client'
 import { Router } from 'express'
 import { requireAuth, requireRole } from '../middleware/auth.js'
 import { asyncHandler, HttpError } from '../errors.js'
 import { startSimulator } from '../simulator/runner.js'
 import { serializeBallEvent } from '../services/ballEvent.js'
 import { parseSequence } from '../services/sequence.js'
-import { measureDatabaseOperation, runMeasuredTransaction } from '../diagnostics.js'
+import { logDiagnostic, measureDatabaseOperation, runMeasuredTransaction } from '../diagnostics.js'
 import { z } from 'zod'
 import { formatPredictionHistory, predictionBucketName, readLeaderboardRows } from '../services/predictions.js'
 import { publishMatchEvent } from '../services/ballBus.js'
@@ -25,6 +26,7 @@ const askQuestionSchema = z.object({ question: z.string().trim().min(3).max(MAX_
 function parseChatPage(query) {
   const parsed = z.object({
     limit: z.coerce.number().int().min(1).max(100).default(50),
+    order: z.literal('published').optional(),
     beforeId: z.coerce.number().int().positive().max(MAX_MESSAGE_ID).optional(),
     afterId: z.coerce.number().int().min(0).max(MAX_MESSAGE_ID).optional(),
   }).strict().safeParse(query)
@@ -41,6 +43,7 @@ function serializeChatMessage(row) {
     text: row.text,
     createdAt: row.createdAt,
     moderationStatus: row.moderationStatus,
+    ...(row.publicationId ? { publicationId: row.publicationId } : {}),
     user: { id: row.user.id, name: row.user.name },
   }
 }
@@ -199,7 +202,10 @@ export function createMatchRouter({
   simulatorStarter = startSimulator,
   matchEventPublisher = publishMatchEvent,
   chatRateLimiter = createChatRateLimiter(),
-  chatModerator = createChatModerator(),
+  chatModerator = createChatModerator({
+    groqKey: process.env.GROQ_API_KEY, openRouterKey: process.env.OPENROUTER_API_KEY,
+    observe: ({ provider, result, ms }) => logDiagnostic({ event: 'chat.moderation', provider, result, durationMs: ms }),
+  }),
   matchAsker = createAskMatchService({ prismaProvider }),
   askRateLimiter = createAskRateLimiter(),
 }) {
@@ -398,10 +404,30 @@ export function createMatchRouter({
   }))
 
   router.get('/:id/chat', asyncHandler(async (req, res) => {
-    const { limit, beforeId, afterId } = parseChatPage(req.query)
+    const { limit, beforeId, afterId, order } = parseChatPage(req.query)
     const prisma = prismaProvider()
     const match = await prisma.match.findUnique({ where: { id: req.params.id }, select: { id: true } })
     if (!match) throw new HttpError(404, 'Match not found')
+    if (order === 'published') {
+      // Legacy approvals retain their original IDs. The trigger allocates
+      // a new ordered cursor only when a message actually becomes public.
+      const position = Prisma.sql`COALESCE(m."publicationId", m.id)`
+      const bound = afterId !== undefined ? Prisma.sql`AND ${position} > ${afterId}`
+        : beforeId !== undefined ? Prisma.sql`AND ${position} < ${beforeId}` : Prisma.empty
+      const rows = await prisma.$queryRaw`
+        SELECT m.id, m."matchId", m.text, m."createdAt", m."moderationStatus", ${position} AS "publicationId",
+          json_build_object('id', u.id, 'name', u.name) AS "user"
+        FROM "Message" m JOIN "User" u ON u.id = m."userId"
+        WHERE m."matchId" = ${req.params.id} AND m."moderationStatus" = 'approved' ${bound}
+        ORDER BY ${position} ${afterId === undefined ? Prisma.sql`DESC` : Prisma.sql`ASC`} LIMIT ${limit + 1}
+      `
+      const messages = rows.slice(0, limit).map(serializeChatMessage)
+      if (afterId === undefined) messages.reverse()
+      const hasMore = rows.length > limit
+      return res.json({ matchId: req.params.id, messages, hasMore,
+        nextBeforeId: hasMore ? messages[0].publicationId : null,
+        nextAfterId: hasMore && afterId !== undefined ? messages.at(-1).publicationId : null })
+    }
     const cursor = beforeId ?? afterId
     const rows = await prisma.message.findMany({
       where: {
@@ -424,6 +450,21 @@ export function createMatchRouter({
       nextBeforeId: hasMore && messages.length ? messages[0].id : null,
       nextAfterId: afterId !== undefined && hasMore && messages.length ? messages.at(-1).id : null,
     })
+  }))
+
+  // Only the authenticated author can check these decisions. No private
+  // message text, fan identifiers or rejection events enter the public stream.
+  router.get('/:id/chat/status', requireAuth(prismaProvider), requireRole('fan'), asyncHandler(async (req, res) => {
+    res.set('Cache-Control', 'private, no-store')
+    const { ids } = req.query
+    if (typeof ids !== 'string' || !/^[1-9]\d{0,9}(,[1-9]\d{0,9}){0,49}$/.test(ids)) {
+      throw new HttpError(400, 'Expected up to 50 message IDs')
+    }
+    const messages = await prismaProvider().message.findMany({
+      where: { matchId: req.params.id, userId: req.user.id, id: { in: ids.split(',').map(parseMessageId) } },
+      select: { id: true, moderationStatus: true },
+    })
+    return res.json({ matchId: req.params.id, messages })
   }))
 
   router.get('/:id/chat/moderation', requireAuth(prismaProvider), requireRole('admin'), asyncHandler(async (req, res) => {
@@ -478,49 +519,81 @@ export function createMatchRouter({
     return res.json({ message })
   }))
 
-  router.post('/:id/chat', requireAuth(prismaProvider), requireRole('fan'), asyncHandler(async (req, res) => {
-    const parsed = chatMessageSchema.safeParse(req.body)
-    if (!parsed.success) throw new HttpError(400, 'Message must contain 1 to 500 characters')
-    const limit = chatRateLimiter.consume(req.user.id)
-    if (!limit.allowed) {
-      const retryAfterSeconds = Math.max(1, Math.ceil(limit.retryAfterMs / 1_000))
-      res.setHeader('Retry-After', String(retryAfterSeconds))
-      throw new HttpError(429, 'You are sending messages too quickly. Please wait before trying again.', {
-        retryAfterSeconds,
-      })
+  // The client keeps the UUID on ambiguous transport failures. Coalesce
+  // concurrent retries here and use the database unique key across restarts.
+  const inFlight = new Map()
+  const author = { user: { select: { id: true, name: true } } }
+  function previous(row, text) {
+    if (row.text !== text) throw new HttpError(409, 'Message key already used')
+    if (row.moderationStatus === 'rejected') throw new HttpError(422, 'Message was blocked by chat moderation')
+    return serializeChatMessage(row)
+  }
+
+  async function postMessage({ matchId, userId, clientMessageId }, text) {
+    const prisma = prismaProvider()
+    const lookup = () => prisma.message.findUnique({
+      where: { matchId_userId_clientMessageId: { matchId, userId, clientMessageId } }, include: author,
+    })
+    if (clientMessageId) {
+      const existing = await lookup()
+      if (existing) return previous(existing, text)
     }
 
     let decision
     try {
-      decision = await chatModerator(parsed.data.text)
+      decision = await chatModerator(text)
     } catch {
-      decision = { decision: 'review', reason: 'provider_error' }
+      decision = { decision: 'review' }
     }
-    if (decision?.decision === 'abusive') {
-      throw new HttpError(422, 'Message was blocked by chat moderation')
-    }
+    if (decision?.decision === 'abusive') throw new HttpError(422, 'Message was blocked by chat moderation')
     const moderationStatus = decision?.decision === 'safe' ? 'approved' : 'pending'
-
     let row
     try {
-      row = await prismaProvider().message.create({
-        data: {
-          matchId: req.params.id,
-          userId: req.user.id,
-          text: parsed.data.text,
-          moderationStatus,
-        },
-        include: { user: { select: { id: true, name: true } } },
+      row = await prisma.message.create({
+        data: { matchId, userId, text, moderationStatus, ...(clientMessageId ? { clientMessageId } : {}) },
+        include: author,
       })
     } catch (error) {
       if (error?.code === 'P2003') throw new HttpError(404, 'Match not found')
+      if (clientMessageId && error?.code === 'P2002') {
+        const existing = await lookup()
+        if (existing) return previous(existing, text)
+      }
       throw error
     }
     const message = serializeChatMessage(row)
-    if (message.moderationStatus === 'approved') {
-      matchEventPublisher({ type: 'chat_message', matchId: req.params.id, message })
+    if (message.moderationStatus === 'approved') matchEventPublisher({ type: 'chat_message', matchId, message })
+    return message
+  }
+
+  router.post('/:id/chat', requireAuth(prismaProvider), requireRole('fan'), asyncHandler(async (req, res) => {
+    const parsed = chatMessageSchema.safeParse(req.body)
+    if (!parsed.success) throw new HttpError(400, 'Message must contain 1 to 500 characters')
+    const clientMessageId = req.get('Idempotency-Key')?.toLowerCase()
+    if (clientMessageId !== undefined && !z.uuidv4().safeParse(clientMessageId).success) {
+      throw new HttpError(400, 'Invalid message key')
     }
-    return res.status(201).json({ message })
+    const identity = { matchId: req.params.id, userId: req.user.id, clientMessageId }
+    const key = clientMessageId && JSON.stringify(identity)
+    const pending = key && inFlight.get(key)
+    const { text } = parsed.data
+    if (pending) {
+      if (pending.text !== text) throw new HttpError(409, 'Message key already used')
+      return res.status(201).json({ message: await pending.operation })
+    }
+    const limit = chatRateLimiter.consume(req.user.id)
+    if (!limit.allowed) {
+      const retryAfterSeconds = Math.max(1, Math.ceil(limit.retryAfterMs / 1000))
+      res.setHeader('Retry-After', String(retryAfterSeconds))
+      throw new HttpError(429, 'You are sending messages too quickly. Please wait before trying again.', { retryAfterSeconds })
+    }
+    const operation = postMessage(identity, text)
+    if (key) inFlight.set(key, { text, operation })
+    try {
+      return res.status(201).json({ message: await operation })
+    } finally {
+      if (key) inFlight.delete(key)
+    }
   }))
 
   router.post('/:id/predictions', requireAuth(prismaProvider), asyncHandler(async (req, res) => {

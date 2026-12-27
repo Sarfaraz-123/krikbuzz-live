@@ -36,6 +36,16 @@ function makeApp({
 }
 
 describe('match chat APIs', () => {
+  it('permits the idempotency header in browser preflight and exposes Retry-After', async () => {
+    const { app } = makeApp()
+    const res = await request(app).options('/api/matches/demo/chat')
+      .set('Origin', 'https://fan.example.test')
+      .set('Access-Control-Request-Method', 'POST')
+      .set('Access-Control-Request-Headers', 'authorization,content-type,idempotency-key').expect(204)
+    expect(res.headers['access-control-allow-headers']).toContain('idempotency-key')
+    expect(res.headers['access-control-expose-headers']).toContain('Retry-After')
+  })
+
   it('bounds message IDs and cursors to PostgreSQL integers before a message query', async () => {
     const { app, prisma, adminToken } = makeApp()
     for (const key of ['beforeId', 'afterId']) {
@@ -245,6 +255,55 @@ describe('match chat APIs', () => {
     expect(rejected.status).toBe(200)
     expect(rejected.body.message.moderationStatus).toBe('rejected')
     expect(conflicting.status).toBe(409)
+    expect(publisher).not.toHaveBeenCalled()
+  })
+
+  it('restricts private status to the authenticated author, with no body text or public cache', async () => {
+    const { app, prisma, fanToken, adminToken } = makeApp({ rows: [{ id: 5, moderationStatus: 'rejected' }] })
+    const url = '/api/matches/demo/chat/status?ids=5'
+    await request(app).get(url).expect(401)
+    await request(app).get(url).set('Authorization', 'Bearer ' + adminToken).expect(403)
+    await request(app).get(url + ',0').set('Authorization', 'Bearer ' + fanToken).expect(400)
+    const result = await request(app).get(url).set('Authorization', 'Bearer ' + fanToken).expect(200)
+    expect(result.headers['cache-control']).toContain('no-store')
+    expect(result.body.messages).toEqual([{ id: 5, moderationStatus: 'rejected' }])
+    expect(prisma.message.findMany).toHaveBeenCalledWith({
+      where: { userId: fan.id, matchId: 'demo', id: { in: [5] } },
+      select: { id: true, moderationStatus: true },
+    })
+  })
+
+  it('coalesces concurrent retries, recognizes persisted retries and blocks conflicting key reuse', async () => {
+    const hold = Promise.withResolvers()
+    const chatModerator = vi.fn(() => hold.promise)
+    const { app, fanToken, publisher, prisma } = makeApp({ chatModerator })
+    const post = (text, key = '14465dbd-6810-420c-b398-ce6305ea5679') =>
+      request(app).post('/api/matches/demo/chat').set('Authorization', 'Bearer ' + fanToken)
+        .set('Idempotency-Key', key).send({ text }).then(r => r)
+    expect((await post('hello', 'invalid')).status).toBe(400)
+    const both = Promise.all([post('hello'), post('hello')])
+    await vi.waitFor(() => expect(prisma.user.findUnique.mock.calls.length).toBe(3))
+    hold.resolve({ decision: 'safe' })
+    const [one, two] = await both
+    expect(one.status).toBe(201)
+    expect(two.body).toEqual(one.body)
+    prisma.message.findUnique.mockResolvedValue(one.body.message)
+    expect((await post('hello')).body).toEqual(one.body)
+    expect((await post('different')).status).toBe(409)
+    expect(chatModerator).toHaveBeenCalledOnce()
+    expect(prisma.message.create).toHaveBeenCalledOnce()
+    expect(publisher).toHaveBeenCalledOnce()
+  })
+
+  it('resolves a cross-process unique-key race without broadcasting a second message', async () => {
+    const { app, fanToken, prisma, publisher } = makeApp({ chatModerator: async () => ({ decision: 'safe' }) })
+    prisma.message.findUnique.mockResolvedValueOnce(null).mockResolvedValueOnce({
+      id: 90, matchId: 'demo', user: fan, createdAt: stamp, moderationStatus: 'approved', text: 'great',
+    })
+    prisma.message.create.mockRejectedValueOnce({ code: 'P2002' })
+    const r = await request(app).post('/api/matches/demo/chat').set('Authorization', 'Bearer ' + fanToken)
+      .set('Idempotency-Key', '14465dbd-6810-420c-b398-ce6305ea5679').send({ text: 'great' }).expect(201)
+    expect(r.body.message.id).toBe(90)
     expect(publisher).not.toHaveBeenCalled()
   })
 })

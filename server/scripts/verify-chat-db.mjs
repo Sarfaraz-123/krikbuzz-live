@@ -6,6 +6,9 @@ import request from 'supertest'
 import { createApp } from '../src/app.js'
 import { disconnectPrisma, getPrismaClient } from '../src/db/client.js'
 
+if (new URL(process.env.DATABASE_URL).hostname !== '127.0.0.1' || process.env.NODE_ENV !== 'test') {
+  throw new Error('Use a dedicated loopback test database and NODE_ENV=test')
+}
 if (!process.env.JWT_SECRET) throw new Error('JWT_SECRET must be configured for live chat verification')
 
 const prisma = getPrismaClient()
@@ -118,7 +121,42 @@ try {
   assert(repeatApprove.status === 200 && events.length === 1, 'Repeated approval broadcast a duplicate event')
   checks.push('live admin approve/reject, public visibility, and post-commit broadcast')
 
-  console.log(JSON.stringify({ result: 'passed', matchId: 'demo', temporaryUsers: userIds.length, temporaryMessages: postedIds.length, checks }))
+  currentStep = 'late approval, private status and concurrent decisions'
+  const decide = (id, action) => request(app).patch(`/api/matches/demo/chat/${id}/moderation`)
+    .set('Authorization', `Bearer ${adminToken}`).send({ action })
+  const newer = await decide(postedIds[4], 'approve')
+  const cursor = newer.body.message.publicationId
+  const repeated = await Promise.all([decide(postedIds[2], 'approve'), decide(postedIds[2], 'approve')])
+  assert(repeated.every(r => r.status === 200), 'Concurrent identical approvals were not idempotent')
+  assert(events.filter(e => e.message.id === postedIds[2]).length === 1, 'Concurrent approvals broadcast more than once')
+  const late = await request(app).get(`/api/matches/demo/chat?order=published&afterId=${cursor}&limit=1`)
+  assert(late.status === 200 && late.body.messages[0]?.id === postedIds[2], 'Missed delayed publication')
+  const older = await request(app).get(`/api/matches/demo/chat?order=published&beforeId=${late.body.messages[0].publicationId}&limit=1`)
+  assert(older.body.messages[0]?.id === postedIds[4], 'Incorrect publication pagination')
+  const raced = await Promise.all([decide(postedIds[3], 'approve'), decide(postedIds[3], 'reject')])
+  assert(raced.map(r => r.status).sort().join() === '200,409', 'Conflicting decisions both succeeded')
+  const privateUrl = `/api/matches/demo/chat/status?ids=${postedIds[1]},${postedIds[2]}`
+  const status = await request(app).get(privateUrl).set('Authorization', `Bearer ${fanToken}`)
+  assert(status.status === 200 && status.body.messages.length === 2 &&
+    status.body.messages.every(m => Object.keys(m).sort().join() === 'id,moderationStatus') &&
+    status.body.messages.some(m => m.moderationStatus === 'rejected'), 'Private results were incomplete')
+  const second = await prisma.user.create({
+    data: { name: 'Another fan', email: `other-${testTag}@example.test`, passwordHash: 'verification-only', role: 'fan' },
+  })
+  userIds.push(second.id)
+  const other = tokenFor(second)
+  const wrongAuthor = await request(app).get(privateUrl).set('Authorization', `Bearer ${other}`)
+  assert(wrongAuthor.status === 200 && !wrongAuthor.body.messages.length, 'Another fan could see private results')
+  const key = randomUUID()
+  const keyedPost = () => request(app).post('/api/matches/demo/chat').set('Idempotency-Key', key)
+    .set('Authorization', `Bearer ${other}`).send({ text: 'Delivery retry' })
+  const responses = await Promise.all([keyedPost(), keyedPost()])
+  const retry = await keyedPost()
+  assert(responses.every(r => r.status === 201 && r.body.message.id === retry.body.message.id) &&
+    await prisma.message.count({ where: { userId: second.id } }) === 1, 'Retry was stored twice')
+  checks.push('late approval pagination, concurrent moderation, author privacy, retry identity')
+
+  console.log(JSON.stringify({ result: 'passed', matchId: 'demo', temporaryUsers: userIds.length, temporaryMessages: postedIds.length + 1, checks }))
 } catch (error) {
   console.error(`Live chat verification failed at ${currentStep}: ${error?.name || 'Error'}${typeof error?.code === 'string' ? ` code=${error.code}` : ''}`)
   process.exitCode = 1

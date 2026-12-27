@@ -3,7 +3,9 @@
   "version": "1.0.0",
   "description": "",
   "type": "module",
-  "engines": { "node": ">=22.12.0 <23" },
+  "engines": {
+    "node": ">=22.12.0 <23"
+  },
   "main": "src/server.js",
   "scripts": {
     "dev": "node --watch src/server.js",
@@ -14,6 +16,7 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "verify:rest-load": "node scripts/verify-rest-load.mjs",
+    "verify:production-stream": "node scripts/verify-production-stream.mjs",
     "verify:websocket-load": "node scripts/verify-websocket-load.mjs",
     "verify:delivery-cadence": "node scripts/verify-delivery-cadence.mjs",
     "benchmark:live": "node scripts/benchmark-live.mjs",
@@ -47,6 +50,7 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "jsdom": "27.4.0",
     "prisma": "^7.10.1",
     "supertest": "^7.3.2",
     "vitest": "^5.1.2"

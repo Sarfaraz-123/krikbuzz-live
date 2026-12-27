@@ -92,6 +92,31 @@ describe('frontend API client', () => {
     expect(fetchImpl.mock.calls[1][1].body).toBe(JSON.stringify({ innings: 1, over: 4, bucket: '6-10' }))
   })
 
+  it('uses the publication cursor, authenticated private status and the same key on retries', async () => {
+    const row = { id: 10, publicationId: 15, matchId: 'demo', text: 'Six!', moderationStatus: 'approved',
+      createdAt: new Date().toISOString(), user: { id: 7, name: 'Fan' } }
+    const messages = [row, { ...row, id: 2, publicationId: 16 }]
+    const status = { id: 2, moderationStatus: 'approved' }
+    const fetchImpl = vi.fn()
+      .mockResolvedValueOnce(response({ matchId: 'demo', messages, hasMore: false, nextAfterId: null, nextBeforeId: null }))
+      .mockResolvedValueOnce(response({ matchId: 'demo', messages: [status] }))
+      .mockResolvedValueOnce(response({ matchId: 'demo', messages: [{ ...status, id: 3 }] }))
+      .mockResolvedValue(response({ message: row }, { status: 201 }))
+    const client = createApiClient({ fetchImpl })
+    await expect(client.getChatMessages('demo', { published: true, afterId: 14 })).resolves.toMatchObject({ messages })
+    expect(fetchImpl.mock.calls[0][0]).toBe('/api/matches/demo/chat?limit=50&order=published&afterId=14')
+    await expect(client.getChatStatus('demo', [2], 'jwt-test')).resolves.toEqual([status])
+    const [path, request] = fetchImpl.mock.calls[1]
+    expect(path).toBe('/api/matches/demo/chat/status?ids=2')
+    expect(request.headers.Authorization).toBe('Bearer jwt-test')
+    await expect(client.getChatStatus('demo', [2], 'jwt-test')).rejects.toThrow('Invalid status response')
+    const messageKey = crypto.randomUUID()
+    for (let n = 3; n <= 4; n++) {
+      await client.sendChatMessage('demo', row.text, 'jwt-test', { messageKey })
+      expect(fetchImpl.mock.calls[n][1].headers['Idempotency-Key']).toBe(messageKey)
+    }
+  })
+
   it('loads ordered bounded chat history and posts a fan message with bearer authentication', async () => {
     const messages = [
       { id: 8, matchId: 'demo', text: 'What a shot!', moderationStatus: 'approved', createdAt: new Date(1_700_000_000_008).toISOString(), user: { id: 7, name: 'Fan' } },

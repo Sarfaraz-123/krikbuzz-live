@@ -37,7 +37,9 @@ flowchart LR
     Jobs <--> DB
     Queue -->|Primary| Groq["Groq"]
     Queue -->|Free fallback| ORouter["OpenRouter"]
-    Mod --> Gemini["Gemini"]
+    Mod -->|Primary| Gemini["Gemini"]
+    Mod -->|Fallback| Groq
+    Mod -->|Free fallback| ORouter
 ```
 
 | Component | Responsibility and choice |
@@ -136,6 +138,8 @@ erDiagram
         int userId FK
         string text
         ModerationStatus moderationStatus
+        uuid clientMessageId
+        int publicationId
     }
     InningsSummary {
         int id PK
@@ -201,7 +205,7 @@ The [HTTP history route](server/src/routes/matches.js) returns every `seq > sinc
 - The [browser session](client/src/lib/matchSync.js) loads match and scorecard snapshots with independent `lastSeq` values. It subscribes from the smaller one, advances each view only past its own watermark and refreshes authoritative snapshots at innings and cycle boundaries. The recent feed deduplicates by match and sequence and retains 50 balls.
 - The server validates the browser origin, match and non-negative cursor, registers for events and captures a replay boundary. `subscribed` includes `headSeq`. It reads history in batches of 100, buffers concurrent balls, discards covered sequences and drains the remaining buffer in order before `sync_complete`. Slow or inconsistent clients are disconnected for recovery.
 - [MatchConnection](client/src/lib/matchConnection.js) ignores old sequence numbers and reconnects on gaps. It advances the cursor only after successful application. Backoff includes jitter. Heartbeats remove unresponsive sockets.
-- `leaderboard_update`, `chat_message`, `commentary_update` and `innings_summary` are independent events. Optional `commentarySince` requests bounded text replay. The UI can reload approved chat by message ID and rankings through REST. A replayed ball never adds points or increments scores twice in the same client state.
+- `leaderboard_update`, `chat_message`, `commentary_update` and `innings_summary` are independent events. Optional `commentarySince` requests bounded text replay. The UI can reload approved chat by publication cursor and rankings through REST. A replayed ball never adds points or increments scores twice in the same client state.
 
 ## Identity, predictions and chat
 
@@ -211,17 +215,27 @@ The [HTTP history route](server/src/routes/matches.js) returns every `seq > sinc
 
 The [settlement query](server/src/simulator/writeDelivery.js) totals bat runs and extras, including the just-inserted ball exactly once. The buckets are `0-5`, `6-10` and `11+`. Exact picks earn ten points, adjacent picks three and distant picks zero. At innings end, picks for unplayed overs close at zero. [Rankings](server/src/services/predictions.js) aggregate points across cycles for that match. Equal totals share a rank. An updated leaderboard is published after settlement commits.
 
-**Chat.** Fans can post one to 500 nonblank characters. The per-user sliding window admits five messages in ten seconds, then returns 429 with `Retry-After`. [Gemini moderation](server/src/services/chatModeration.js) runs on the chat request. A safe decision allows persistence and broadcast. Abuse returns 422 before either. Uncertainty, a missing key or provider failure puts the message in a private pending queue. Admins can approve or reject pending messages. Approval publishes once, rejection remains private and conflicting repeat decisions return 409. Only approved messages are public.
+**Chat submission.** The [fan endpoint](server/src/routes/matches.js) accepts 1–500 trimmed characters. A per-user sliding window allows five submissions in ten seconds. HTTP 429 exposes `Retry-After`. The [composer](client/src/components/ChatComposer.jsx) keeps edits separate from the in-flight text. It reuses a UUID on retry. Concurrent identical requests share work and a unique database key on match, author and UUID prevents duplicate writes across restarts. The browser merges HTTP, approved `chat_message` events and recovered pages by stable message ID.
+
+**Moderation.** A narrow multilingual filter rejects clear abuse before inference. [Classification](server/src/services/chatModeration.js) uses Gemini 3.5 Flash-Lite, then Groq GPT-OSS-120B and OpenRouter Free for technical failures. Each available provider gets at most one attempt. The 850/1,000/900 ms caps share 1,950 ms total. Eight active classifications can run per process. Cooldowns skip failing providers. A safe verdict permits publication after persistence. Abuse returns 422 before storage. Explicit uncertainty or safety blocks stop escalation. Invalid output, timeouts or quota failures without a usable alternative, and excess load go to private review. No scoring transaction waits for moderation. Providers can share quotas with other features.
+
+**Decisions and ordering.** Admins conditionally update pending rows. A repeat decision is idempotent, an opposite decision returns 409 and only the first approval broadcasts. The [chat migration](server/prisma/migrations/20261227160000_chat_delivery/migration.sql) assigns a publication sequence on approval. A transaction advisory lock serializes publications per match independently of scoring. Existing approved messages retain their original IDs as cursors. `order=published` pages follow approval order, so late approvals with smaller IDs remain recoverable. The default API still paginates by submission ID. Only completed REST pages advance the browser recovery cursor. Socket frames can arrive ahead of a missing page.
+
+The browser saves only pending IDs per fan and match. While there are pending IDs, it checks up to 50 every three seconds against an authenticated, non-cacheable status endpoint. Rejection is private. Refreshing the same browser can recover a pending decision. Clearing storage loses these local reminders. The admin queue remains available independently.
 
 ## AI and factual boundaries
 
-[Scheduling](server/src/services/aiCoordinator.js) allows one active generation request by default. Waiting jobs prioritize questions over commentary and commentary over summaries. A bounded waiting queue, time limits, transient retries and provider cooldowns constrain work. Interactive requests can move ahead of queued jobs but cannot cancel an already running call. Gemini moderation runs separately.
+[Scheduling](server/src/services/aiCoordinator.js) allows one active generation request by default. Waiting jobs prioritize questions over commentary and commentary over summaries. A bounded waiting queue, time limits, transient retries and provider cooldowns constrain work. Interactive requests can move ahead of queued jobs but cannot cancel an already running call. Chat classification runs separately from this queue.
 
 | Work | Input and checks | Failure behavior |
 |---|---|---|
 | [Commentary](server/src/services/commentaryQueue.js) | The default queue holds 100 items. Dispatch occurs at four deliveries or after 6.5 seconds. Groq receives committed facts. The parser checks sequence mapping, the batter and bowler, run words, extras, wickets and allowed vocabulary. | A free OpenRouter model can take a failed batch or individually rejected lines. Unusable results receive a labelled data-based line. Validation favors accuracy at the expense of variety. |
 | [Ask the Match](server/src/services/askMatch.js) | The server loads stored facts, computes answer options and accepts only a verified selection. It caches results against match state and shares concurrent identical lookups. | Unsupported questions, prompt injection and predictions are refused. A failed model cannot supply arbitrary statistics. Missing data produces an unavailable answer. |
 | [Innings summaries](server/src/services/inningsSummary.js) | For a completed innings, compute candidates from persisted data. Accept exactly three distinct known IDs and render the corresponding server text. | Invalid responses or unavailable providers select the first three computed highlights. Each innings has one stored summary. |
+
+**Voice Ask the Match.** The [voice hook](client/src/lib/useAskVoice.js) starts one browser recognition session per explicit microphone action. Interim results update the draft only. A final result remains editable. Cancellation, timeout and failed recognition restore the prior draft. Navigation, hidden mobile panels and match changes stop voice activity. The browser may process audio remotely. The application keeps only the input language preference in local storage for this feature.
+
+Both input modes submit the same `{question}` through the [existing submitter](client/src/lib/askMatch.js) to `POST /api/matches/:id/ask`. The original question goes through the existing validation, rate limit and guardrails. A [bounded phrase list](server/src/services/askLanguage.js) maps supported Hindi and Hinglish queries to existing fact lookups. Team aliases must match stored participants. Unknown phrases get a refusal. Speech adds no provider call. [Playback formatting](client/src/lib/askSpeech.js) expands scores and overs in a temporary spoken copy. The display retains the server answer. Recognition and synthesis operate independently of score synchronization.
 
 [Commentary persistence](server/src/services/commentaryPersistence.js) updates the intended ball idempotently. The socket update follows persistence and includes attribution. A score can appear before its text. Fallback is never credited as AI output. Teams can inspect coverage by grouping `Ball.commentarySource` and tracking nulls separately.
 
@@ -236,7 +250,7 @@ The [settlement query](server/src/simulator/writeDelivery.js) totals bat runs an
 
 ## Measurements and limits
 
-Both Windows runs used 50 WebSocket clients on the backend host, TLS-verified PostgreSQL and a two-second target. The earlier remote test excluded two intentional end-of-match pauses from its active intervals. The current local test counts every interval, including both cycle transitions. Values are milliseconds. Generation-to-receipt ends at the client callback, before browser paint. Neither test measures the deployed path.
+The [deployed read-only benchmark and latest isolated run](docs/verification.md#production-evaluation) are recorded separately. The following **earlier** Windows runs used 50 WebSocket clients on the backend host, TLS-verified PostgreSQL and a two-second target. The earlier remote test excluded two intentional end-of-match pauses from its active intervals. The local test counts every interval, including both cycle transitions. Values are milliseconds. Generation-to-receipt ends at the client callback, before browser paint. Neither test measures the deployed path.
 
 | Test condition | Active interval mean / P95 / max | Generation to commit mean / P95 / max | Commit to receipt mean / P95 / max | Total mean / P95 / max |
 |---|---|---|---|---|

@@ -2,7 +2,9 @@
 
 A mobile cricket match centre built for India AI Open 2026, Round 2. Follow the public match `demo`, make a next-over prediction, or ask who has hit the most boundaries. Every score comes from a persisted delivery. A reconnecting browser can recover the balls it missed.
 
-**Deployment status** — Vercel and Render are planned. There is no verified public deployment link. The application runs locally with PostgreSQL.
+[Live site](https://krikbuzz-live-three-vert.vercel.app) · [Watch demo](https://krikbuzz-live-three-vert.vercel.app/matches/demo) · [Render API health](https://krikbuzz-live-odhj.onrender.com/api/health)
+
+The public deployment was checked on 27 December 2026. The chat changes in this checkout still require a [database migration and release](docs/deployment.md#database-and-release-checks). Voice Ask the Match is implemented locally and awaits release.
 
 ## What fans can do
 
@@ -10,7 +12,15 @@ A mobile cricket match centre built for India AI Open 2026, Round 2. Follow the 
 - Keep watching when a new cycle starts. A ten-second banner in the scoreboard and ball-by-ball feed shows the previous winner and margin, or a tie.
 - Sign up, predict a run range before an over starts and see the live leaderboard update after settlement.
 - Join moderated match chat. Admins can review messages that need a decision.
-- Ask questions about stored match facts and read three highlights at the end of an innings.
+- Ask questions about stored match facts by text or voice, listen to the answers and read three highlights at the end of an innings.
+
+### Voice Ask the Match
+
+Open **Commentary → Ask the Match**. Select English (India) or Hindi, press the microphone and allow microphone access. Dictation appends to your draft. Stop with the square button or finish speaking. **Cancel** or Escape restores the draft. The listening limit is 15 seconds. Review the text, edit it and press **Ask** to submit.
+
+Try “Who is the top scorer?”, “भारत का स्कोर क्या है?” or “Score kya hai?”. The app recognizes a limited set of Hindi and Hinglish cricket questions. Transcription depends on the browser. Answers are in English. Press the speaker to play or stop the current answer. **Read answers aloud** is off by default.
+
+Use HTTPS or localhost. [Browser speech recognition](https://developer.mozilla.org/en-US/docs/Web/API/SpeechRecognition) may process audio through an external service. Krikbuzz stores no recordings and sends only submitted question text to its API. It remembers the input language on this device. [Speech playback](https://developer.mozilla.org/en-US/docs/Web/API/SpeechSynthesis) depends on available voices. Typing works without either feature. See the [voice checks](docs/verification.md#voice-ask-the-match).
 
 ## Design and repository
 
@@ -69,7 +79,7 @@ npm.cmd run dev
 Open the Vite address printed in the terminal and visit `/matches/demo`. The development proxy sends `/api` and `/ws` to port 3000. Set `KRIKBUZZ_DEV_PROXY_TARGET` in the Vite shell if the API runs elsewhere. The [client template](client/.env.example) documents the public origins for split hosting. Never put a secret in a `VITE_` variable.
 
 - **Fan** — In Live, choose **Create account** under Next-over prediction. Use a dedicated local test email, name and password. Sign out, then choose **Sign in** and use the same email and password. The same session works in chat.
-- **Admin** — In a separate browser profile, open Commentary and sign in through chat with the private local seed credentials. With Gemini unset, a fan message stays in the private review queue until approved. Never publish these credentials.
+- **Admin** — In a separate browser profile, open Commentary and sign in through chat with the private local seed credentials. With all three provider keys blank, an ordinary fan message stays in the private review queue until approved. Never publish these credentials.
 
 ## HTTP and WebSocket contracts
 
@@ -88,8 +98,9 @@ Use JSON request bodies. Protected routes expect `Authorization: Bearer <token>`
 | `POST /api/matches/:id/predictions` | Authenticated · `{innings,over,bucket}` with `0-5`, `6-10` or `11+` | 201 `{prediction}` |
 | `GET /api/matches/:id/predictions` | Authenticated | `{predictions:[...]}` |
 | `GET /api/matches/:id/leaderboard` | Public | `{matchId,leaderboard:[...]}` |
-| `POST /api/matches/:id/chat` | Fan · `{text}` | 201 `{message}`, approved or pending |
-| `GET /api/matches/:id/chat` | Public · `limit` and either `beforeId` or `afterId` | Approved messages and pagination |
+| `POST /api/matches/:id/chat` | Fan · `{text}`. Optional `Idempotency-Key` UUID v4, reused for a retry | 201 `{message}`, approved or pending. Abuse returns 422. A sixth attempt in ten seconds returns 429 with `Retry-After`. |
+| `GET /api/matches/:id/chat` | Public · `limit` and either `beforeId` or `afterId` | Approved messages and pagination. Add `order=published` for cursors based on `publicationId`, including delayed approvals. |
+| `GET /api/matches/:id/chat/status?ids=1,2` | Fan · up to 50 IDs | Own decisions only, `{matchId,messages:[{id,moderationStatus}]}` |
 | `GET /api/matches/:id/chat/moderation` | Admin | Pending review queue |
 | `PATCH /api/matches/:id/chat/:messageId/moderation` | Admin · `{action}` with `approve` or `reject` | `{message}` |
 | `POST /api/matches/:id/ask` | Public · `{question}` | `{answer:"..."}` |
@@ -124,7 +135,7 @@ $env:WS_LOAD_EVENTS = '5'
 npm.cmd run verify:websocket-load
 ```
 
-The WebSocket timing tool needs the same machine and diagnostics file as the running server. Cadence checks measure receipt intervals. Keep logs private and turn diagnostics off afterwards. [Verification and benchmarks](docs/verification.md) covers test isolation, commands that write data or consume quota, and interpretation of results.
+For a hosted service, use the [read-only stream check](docs/verification.md#production-evaluation) with a recent cursor. It runs without server diagnostics. The local `verify:websocket-load` tool needs the same machine and diagnostics file as the running server. Cadence checks measure receipt intervals. Keep logs private and turn diagnostics off afterwards. [Verification and benchmarks](docs/verification.md) covers test isolation, commands that write data or consume quota, and interpretation of results.
 
 ## Round 2 requirements
 
@@ -132,13 +143,13 @@ The WebSocket timing tool needs the same machine and diagnostics file as the run
 |---|---|---|
 | M1 · Authentication and roles | Pass | JWT, Argon2id and server-side fan/admin guards. [Auth tests](server/tests/app.test.js) |
 | M2 · Persistent scoring | Pass | Sequenced balls, legal overs, wickets, extras and run rates. [Scoring](server/tests/scoring.test.js) and [API tests](server/tests/matches.test.js) |
-| M3 · Live delivery and recovery | Partial | Ordered replay passed. Four of 289 deliveries exceeded one second in the remote database run. [Socket tests](server/tests/websocket.test.js) |
+| M3 · Live delivery and recovery | Partial | All 1,500 live receipts arrived in order across 50 clients. The deployed generation timestamp is unavailable. [Socket tests](server/tests/websocket.test.js) |
 | M4 · Predictions | Pass | Unique picks, over lock, 10/3/0 points and live rankings. [Prediction tests](server/tests/predictions.test.js) |
-| M5 · Moderated chat | Pass | Match-scoped events, five messages per ten seconds, 429 on excess and 422 on an abusive verdict. [Chat tests](server/tests/chat.test.js) |
+| M5 · Moderated chat | Local pass, rollout pending | Match-scoped approvals, private decisions, five messages per ten seconds, 429 on excess and 422 on abuse. [Chat tests](server/tests/chat.test.js) |
 | M6 · Grounded AI | Partial | Asynchronous validated commentary and [fact-based Q&A](server/tests/askMatch.test.js). Fallback cannot count as genuine AI for every ball. |
 | M7 · Mobile experience | Pass for tested basics | Responsive views, state handling, keyboard controls and accessible labels. [UI tests](client/src/components/matchCentre.test.jsx). Full assistive-technology testing remains open. |
 
-Implemented extras include [three-highlight innings summaries](server/tests/inningsSummary.test.js), an admin moderation queue and restart recovery. All 165 [verified summaries](docs/verification.md#verified-scope) contain three nonempty highlights. Redis and multi-instance delivery are proposed only.
+Implemented extras include [Voice Ask the Match](#voice-ask-the-match), [three-highlight innings summaries](server/tests/inningsSummary.test.js), an admin moderation queue and restart recovery. All 40 [recent public summaries](docs/verification.md#production-evaluation) contained three highlights. Redis and multi-instance delivery are proposed only.
 
 ## AI usage log
 
@@ -146,13 +157,14 @@ Implemented extras include [three-highlight innings summaries](server/tests/inni
 |---|---|
 | Development | ChatGPT and Codex assisted with implementation, tests, diagnosis and documentation. Generated suggestions were checked against source, contract tests and benchmarks. Human review of inaccurate experimental commentary led to retaining the existing provider chain. |
 | Commentary | Groq (`GROQ_API_KEY`) generates batches. Free OpenRouter (`OPENROUTER_API_KEY`) handles failed requests or rejected lines. Sequence, player and outcome checks reject inconsistent text. Stored data supplies a labelled fallback. |
+| Voice input and playback | Browser Web Speech APIs handle dictation and reading. They add no application AI calls. Both input modes use the same text validation, rate limit and verified answer options. |
 | Ask and summaries | The server computes facts. Models may select a verified answer or exactly three distinct highlight IDs. Invalid responses fall back to stored facts. Unsupported questions get a refusal. |
-| Chat | Gemini (`GEMINI_API_KEY`) classifies messages. Abuse is blocked before storage. Uncertain results and failures require human moderation. |
+| Chat | A narrow abuse filter precedes Gemini (`GEMINI_API_KEY`). On technical failure Groq and free OpenRouter can classify within a shared 1.95 s budget. Only a safe verdict publishes. Uncertain or unresolved decisions stay private for admin review. |
 
 ## Production and limitations
 
 The [deployment guide](docs/deployment.md) covers Vercel, Render and Supabase. Build `client/` with `npm run build` and publish `dist/`. In `server/` run `npm run db:generate`, `npm run db:status` and `npm run check:production` before `npm start`. Configure one backend replica and use `/api/ready` for Render health checks. The Caddy and systemd examples are optional for self-hosting.
 
-- The simulator targets two seconds per ball across cycles. Two cycle gaps measured 2,000 and 2,004 ms in an isolated 50-client test. An earlier remote database test had three gaps over three seconds during play. Production timing still needs verification.
+- The simulator targets two seconds per delivery. The deployed 30-ball sample had a 2,003 ms maximum database interval. Estimated transaction start to client receipt was 136.60 ms at P95. [Conditions and limitations](docs/verification.md#production-evaluation) include clock uncertainty and earlier violations.
 - Render Free can sleep. A continuously running simulator needs a persistent host. Free model quotas and database storage also limit sustained operation.
-- Next priorities are a deployed 50-client timing test, a supervised rolling restart and a retention strategy that preserves replay. See [measurements and design limits](ARCHITECTURE.md#measurements-and-limits).
+- Next priorities are post-release chat and generation timing checks, a supervised rolling restart and a retention strategy that preserves replay. See [measurements and design limits](ARCHITECTURE.md#measurements-and-limits).

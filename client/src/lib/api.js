@@ -85,11 +85,12 @@ export function createApiClient({
   if (typeof fetchImpl !== 'function') throw new TypeError('Fetch API is required')
   const root = trimTrailingSlash(baseUrl)
 
-  async function request(path, { signal, method = 'GET', token, body: requestBody } = {}) {
+  async function request(path, { signal, method = 'GET', token, body: requestBody, messageKey } = {}) {
     let response
     try {
       const headers = { Accept: 'application/json' }
       if (requestBody !== undefined) headers['Content-Type'] = 'application/json'
+      if (messageKey) headers['Idempotency-Key'] = messageKey
       if (token) headers.Authorization = `Bearer ${token}`
       response = await fetchImpl(`${root}${path}`, {
         method,
@@ -151,6 +152,7 @@ export function createApiClient({
 
   function isChatMessage(value, matchId) {
     return Boolean(value && Number.isSafeInteger(value.id) && value.id > 0 && value.matchId === matchId &&
+      (value.publicationId === undefined || (Number.isSafeInteger(value.publicationId) && value.publicationId > 0)) &&
       typeof value.text === 'string' && value.text.length > 0 && value.text.length <= 500 &&
       typeof value.createdAt === 'string' && Number.isFinite(Date.parse(value.createdAt)) &&
       ['pending', 'approved', 'rejected'].includes(value.moderationStatus) &&
@@ -235,22 +237,33 @@ export function createApiClient({
         'The Ask the Match response is malformed.')
       return body.answer
     },
-    async getChatMessages(id, { limit = 50, beforeId, afterId, signal } = {}) {
+    async getChatMessages(id, { limit = 50, beforeId, afterId, published = false, signal } = {}) {
       if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100 || (beforeId !== undefined && afterId !== undefined)) {
         throw new TypeError('Chat pagination parameters are invalid')
       }
       const query = new URLSearchParams({ limit: String(limit) })
       if (beforeId !== undefined) query.set('beforeId', String(beforeId))
+      if (published) query.set('order', 'published')
       if (afterId !== undefined) query.set('afterId', String(afterId))
       const body = await request(`/api/matches/${encodeURIComponent(id)}/chat?${query}`, { signal })
       requireShape(body?.matchId === id && Array.isArray(body.messages) && body.messages.every((message) => isChatMessage(message, id)) &&
         body.messages.every((message) => message.moderationStatus === 'approved') &&
         typeof body.hasMore === 'boolean' && (body.nextBeforeId === null || Number.isSafeInteger(body.nextBeforeId)) &&
         (body.nextAfterId === null || Number.isSafeInteger(body.nextAfterId)), 'The chat history response is malformed.')
+      const position = message => published ? message.publicationId : message.id
+      requireShape(body.messages.every(m => Number.isSafeInteger(position(m)) && position(m) > 0), 'Invalid chat cursor.')
       for (let index = 1; index < body.messages.length; index += 1) {
-        requireShape(body.messages[index - 1].id < body.messages[index].id, 'Chat messages must be strictly ordered.')
+        requireShape(position(body.messages[index - 1]) < position(body.messages[index]), 'Chat messages must be strictly ordered.')
       }
       return body
+    },
+    async getChatStatus(id, ids, token, { signal } = {}) {
+      if (!token || !ids.length || ids.length > 50 || !ids.every(n => Number.isSafeInteger(n) && n > 0)) throw new TypeError('Invalid status request')
+      const query = new URLSearchParams({ ids: ids.join(',') })
+      const body = await request(`/api/matches/${encodeURIComponent(id)}/chat/status?${query}`, { token, signal })
+      requireShape(body?.matchId === id && Array.isArray(body.messages) && body.messages.every(m =>
+        ids.includes(m.id) && ['approved', 'pending', 'rejected'].includes(m.moderationStatus)), 'Invalid status response.')
+      return body.messages
     },
     async sendChatMessage(id, text, token, options = {}) {
       if (typeof token !== 'string' || !token) throw new TypeError('A bearer token is required to send a chat message')

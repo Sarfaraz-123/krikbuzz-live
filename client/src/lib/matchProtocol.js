@@ -22,6 +22,7 @@ export function validInningsSummary(frame, matchId) {
 export function validChatMessage(frame, matchId) {
   const message = frame?.message
   return Boolean(frame?.type === 'chat_message' && frame.matchId === matchId && message?.moderationStatus === 'approved' &&
+    (message.publicationId === undefined || (Number.isSafeInteger(message.publicationId) && message.publicationId > 0)) &&
     message.matchId === matchId && Number.isSafeInteger(message.id) && message.id > 0 && typeof message.text === 'string' &&
     message.text.length > 0 && message.text.length <= 500 && Number.isSafeInteger(message.user?.id) &&
     typeof message.user?.name === 'string' && validDate(message.createdAt))

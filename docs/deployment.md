@@ -2,11 +2,11 @@
 
 [Setup and API](../README.md) · [Architecture](../ARCHITECTURE.md) · [Verification](verification.md)
 
-**Planned, not deployed.** The intended split is a static Vite frontend on Vercel, one Node.js web service on Render and the existing Supabase PostgreSQL project. There is no verified public URL. The same server handles HTTP, WebSocket upgrades, the simulator and background work.
+The [Vercel frontend](https://krikbuzz-live-three-vert.vercel.app/matches/demo) and [Render API](https://krikbuzz-live-odhj.onrender.com/api/health) served the public demo on 27 December 2026. Render handles HTTP, WebSocket upgrades, simulation and background work. Supabase stores durable state. The [production evaluation](verification.md#production-evaluation) predates the chat release described here.
 
 ## Decide whether the hosts fit
 
-| Service | Proposed use | Constraint |
+| Service | Role | Constraint |
 |---|---|---|
 | [Vercel Hobby](https://vercel.com/docs/plans/hobby) | Personal, non-commercial frontend, project root `client` | Only public origin values belong in the build. Check [plan eligibility](https://vercel.com/legal/terms) before use. |
 | [Render Free web service](https://render.com/docs/free) | One Node process, project root `server` | Can sleep after 15 minutes without incoming HTTP requests or WebSocket messages. Internal timers and database writes do not guarantee uptime. Free hours are shared across the workspace. Local disk is ephemeral. |
@@ -18,12 +18,22 @@ Render [supports WebSockets](https://render.com/docs/websocket), but this plan i
 
 1. Use a patched Node 22.x version at least 22.12. Install the locked server dependencies with `npm ci --include=dev` in `server/`. Prisma CLI is a development dependency. Generate the client with `npm run db:generate`.
 2. Follow [Supabase connection guidance](https://supabase.com/docs/guides/database/connecting-to-postgres). Use a direct connection when reachable or the session pooler on 5432. Keep TLS certificate verification enabled. The runtime and migration connections must point to the same project and database. One lock session is required in addition to the application pool.
-3. Run `npm run db:status` with the target settings on a trusted machine. The repository has [four migrations](../server/prisma/migrations/). If current, skip migration deployment. Stop on edited, failed, divergent or missing history. For future pending migrations, review the SQL, arrange a recoverable backup, stop the old writer and run `npm run db:deploy` once. Repeat status. Never reset, push a schema, run development migrations or seed the existing database.
+3. Run `npm run db:status` with the target settings on a trusted machine. The repository has [five migrations](../server/prisma/migrations/). If current, skip migration deployment. Stop on edited, failed, divergent or missing history. For pending migrations, review the SQL, arrange a recoverable backup, stop the old writer and run `npm run db:deploy` once. Repeat status. Never reset, push a schema, run development migrations or seed the existing database.
 4. Run `npm run check:production` with the final private configuration and CA available. It validates settings and reads persisted `demo` state without starting a simulator or testing provider keys. An unsuccessful check blocks startup.
+
+### Chat rollout
+
+The read-only Supabase status check showed one pending migration, [20261227160000_chat_delivery](../server/prisma/migrations/20261227160000_chat_delivery/migration.sql). It adds nullable columns, indexes, a sequence and a trigger. The migration role needs permission to alter `Message` and create these objects. Allow for table and index locks. Check runtime permissions on the sequence if the writer uses a different role.
+
+1. Disable automatic releases during the change. Complete steps 1–3 above in a maintenance window. If any other migration is pending, stop and reconcile the history first. Confirm `npm run db:status` reports the database is current.
+2. Keep provider credentials private and replace any exposed key in the provider dashboard and Render. No new runtime variable is required. Confirm `BROWSER_ORIGINS=https://krikbuzz-live-three-vert.vercel.app`. Run step 4, roll out Render first and check `/api/health`, `/api/ready` and a rising `lastSeq`.
+3. Check `GET /api/matches/:id/chat?limit=1&order=published` using `demo`. Expect 200 and a positive `publicationId` on each returned message. Only then release the client. The previous backend does not support this cursor or the private decision endpoint.
+4. In Vercel keep `VITE_API_BASE_URL=https://krikbuzz-live-odhj.onrender.com` and `VITE_WS_BASE_URL=wss://krikbuzz-live-odhj.onrender.com`. Rebuild, refresh the direct match link and confirm WSS status 101. Check the new title and browser console on mobile.
+5. Repeat the [read-only benchmark](verification.md#production-evaluation). Test posting, late approval, rejection, retry and 429 in a separate test deployment with its own database and test accounts. Do not run mutation or abuse tests against the public demo.
 
 ## Render backend
 
-Create one [Node web service](https://render.com/docs/web-services) with root `server`. Reserve the frontend and backend hostnames so the two deployments can reference one another. Set [Node version](https://render.com/docs/node-version) using `NODE_VERSION` or the supported project engine range.
+Use one [Node web service](https://render.com/docs/web-services) with root `server`. Set [Node version](https://render.com/docs/node-version) using `NODE_VERSION` or the supported project engine range.
 
 | Setting | Value |
 |---|---|
@@ -41,7 +51,7 @@ Use the platform's [private settings and secret files](https://render.com/docs/c
 - Save the project's CA certificate alone as `supabase-ca.crt`. Set `SUPABASE_CA_CERT_PATH=/etc/secrets/supabase-ca.crt`. Use an appropriate path for each machine. Never upload a private key.
 - Configure `DATABASE_URL` and optional `DIRECT_URL`. Percent-encode credentials. Include `sslmode=verify-full` and `sslrootcert=/etc/secrets/supabase-ca.crt` on the service. The Prisma CLI checks that the root certificate path matches `SUPABASE_CA_CERT_PATH`. Use the local CA path when running the CLI elsewhere.
 - Generate a distinct `JWT_SECRET` for this deployment. One option is `npm run jwt:init` in a separate private checkout with a new `server/.env` and blank signing key. The helper stores 48 random bytes as base64url without printing the secret. Transfer it privately to the dashboard. Preserve the key across restarts. Rotating it invalidates existing tokens.
-- Keep `GROQ_API_KEY`, `OPENROUTER_API_KEY` and `GEMINI_API_KEY` on the backend for live features. Preserve the free provider settings in [the template](../.env.example). Blank keys select data-based fallback or pending moderation. Omit seed credentials and experimental provider settings.
+- Keep `GROQ_API_KEY`, `OPENROUTER_API_KEY` and `GEMINI_API_KEY` on the backend for live features. Preserve the free provider settings in [the template](../.env.example). Gemini is primary for chat. Eligible configured providers can handle technical failures within the same deadline. With all keys blank, ordinary chat goes to manual review. Omit seed credentials and experimental provider settings.
 
 ### Rolling replacement
 
@@ -55,15 +65,7 @@ During a supervised replacement, check continuous sequence numbers on an existin
 
 Select the [Vite preset](https://vercel.com/docs/frameworks/frontend/vite), root `client`, Node 22.x, install command `npm ci`, build command `npm run build` and output `dist`. Supply `VITE_API_BASE_URL` as the HTTPS API origin and `VITE_WS_BASE_URL` as the WSS origin. Do not append `/api` or `/ws`. The client can derive WSS from HTTPS if the socket setting is blank. Rebuild after changing these public values.
 
-React Router needs a rewrite for direct navigation to `/matches/demo`. The following is a **proposed** `vercel.json` in the Vercel project root. Apply it when configuring hosting. It assumes default URL settings and a separate API origin.
-
-```json
-{
-  "rewrites": [
-    { "source": "/(.*)", "destination": "/index.html" }
-  ]
-}
-```
+[client/vercel.json](../client/vercel.json) supplies the SPA rewrite for direct navigation to `/matches/demo`. This path also passed a direct browser refresh on the deployed site.
 
 Use the final Vercel production origin in the backend allowlist. Verify it again if the hostname changes. No server files, private environment files or provider keys belong in the browser build.
 

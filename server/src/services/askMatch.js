@@ -1,5 +1,6 @@
 import { measureDatabaseOperation } from '../diagnostics.js'
 import { aiCoordinator } from './aiCoordinator.js'
+import { matchQuestion } from './askLanguage.js'
 
 const MAX_QUESTION_LENGTH = 300
 const MAX_ANSWER_LENGTH = 4_000
@@ -188,6 +189,15 @@ function answerOptions(question, facts) {
     return [`${leaders.length > 1 ? 'Leading wicket-takers' : 'Leading wicket-taker'} in ${label}: ${leaders.map((row) => `${row.name} (${row.team}) with ${plural(row.wickets, 'wicket')}`).join(', ')}.`]
   }
 
+  if (/\b(?:balls?|deliveries)\s+(?:are\s+)?(?:remaining|left|remain|to go)\b|\bremaining (?:legal )?(?:balls?|deliveries)\b/i.test(question)) {
+    const active = selectedInnings.find(innings => innings.status === 'live')
+    if (!active || !Number.isSafeInteger(active.legalBalls) || active.legalBalls < 0 || active.legalBalls >= MAX_INNINGS_LEGAL_BALLS) {
+      return [UNAVAILABLE]
+    }
+    return [active.battingTeam.name + ' have ' + plural(MAX_INNINGS_LEGAL_BALLS - active.legalBalls, 'legal ball') +
+      ' remaining in innings ' + active.number + ' of ' + label + '.']
+  }
+
   if (asksTarget) {
     const targets = selectedInnings.filter((innings) => innings.target !== null)
     if (targets.length) return unique(targets.map((innings) => `${innings.battingTeam.name}'s target in ${label} is ${innings.target} runs.`))
@@ -300,7 +310,7 @@ function intentCategory(question) {
   if (/\b(?:bowling figures|bowling|bowler|economy)\b/i.test(question)) return 'bowling_figures'
   if (/\b(?:wickets?|dismissals?|out)\b/i.test(question)) return 'wickets'
   if (/\b(?:run rate|scoring rate|crr|rrr)\b/i.test(question)) return 'run_rate'
-  if (/\b(?:overs?|legal balls?)\b/i.test(question)) return 'overs'
+  if (/\b(?:overs?|legal balls?|balls? (?:left|remaining)|remaining balls?)\b/i.test(question)) return 'overs'
   return 'score'
 }
 
@@ -410,18 +420,19 @@ export function createAskMatchService({ prismaProvider, ai = aiCoordinator, env 
     const row = rows[0]
     const cycle = reference.cycle ?? row.currentCycle
     const facts = buildCycleFacts(row, cycle)
-    const options = answerOptions(normalizedQuestion, facts)
+    const intent = matchQuestion(normalizedQuestion, facts)
+    const options = intent && answerOptions(intent, facts)
     if (!options) return { status: 200, answer: DEFAULT_REFUSAL }
     const dataUnavailable = options.length === 1 && (options[0] === UNAVAILABLE || options[0].includes('No innings data is stored'))
     if (dataUnavailable) return { status: 200, answer: options[0] }
 
-    const answerCacheKey = cacheKey(matchId, row, cycle, normalizedQuestion)
+    const answerCacheKey = cacheKey(matchId, row, cycle, intent)
     const cached = cachedAnswer(answerCacheKey)
     if (cached) return { status: 200, answer: cached }
 
     let pending = inFlight.get(answerCacheKey)
     if (!pending) {
-      pending = generateVerifiedAnswer(options, intentCategory(normalizedQuestion), ai, env)
+      pending = generateVerifiedAnswer(options, intentCategory(intent), ai, env)
         .then((answer) => {
           storeAnswer(answerCacheKey, answer)
           return answer

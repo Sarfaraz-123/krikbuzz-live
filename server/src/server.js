@@ -9,6 +9,7 @@ import { validateRuntime } from './runtime.js'
 import { logSafeError } from './logging.js'
 import { describeConnectionUrl, flushDiagnosticLog, logDiagnostic, safeErrorCategory } from './diagnostics.js'
 import { startSimulator, stopSimulator } from './simulator/runner.js'
+import { createDeploymentRelay } from './services/deploymentRelay.js'
 import { createWebSocketHub } from './services/websocketHub.js'
 import { commentaryPersistence } from './services/commentaryPersistence.js'
 import { inningsSummaryService } from './services/inningsSummary.js'
@@ -35,6 +36,8 @@ export async function startServer({
   installSignalHandlers = true,
   prismaProvider = getPrismaClient,
   acquireLock = acquireSimulatorLock,
+  rollingDeploy = process.env.NODE_ENV === 'production' && process.env.RENDER === 'true' && Boolean(process.env.RENDER_SERVICE_ID),
+  lockWaitMs = rollingDeploy ? 120_000 : 5_000,
   simulatorStarter = startSimulator,
   simulatorStopper = stopSimulator,
   commentaryPersistenceService = commentaryPersistence,
@@ -45,6 +48,8 @@ export async function startServer({
   websocketHubFactory = createWebSocketHub,
 } = {}) {
   validateRuntime(process.env, port)
+  const startup = new AbortController()
+  let servicesStarted = false
   let shutdownPromise
   let releaseLock
   let lockLost = false
@@ -52,7 +57,11 @@ export async function startServer({
   let simulatorStartupPromise
   let commentaryPersistenceStarted = false
   let inningsSummaryStarted = false
+  let relay
+  const isReady = () => !shutdownPromise && !lockLost && !startup.signal.aborted &&
+    (servicesStarted || Boolean(relay?.ready()))
   const app = appFactory({
+    isReady,
     simulatorStarter: (matchId) => {
       if (shutdownPromise || !simulatorStarted || lockLost) return false
       if (process.env.NODE_ENV === 'production' && matchId !== 'demo') return false
@@ -61,9 +70,14 @@ export async function startServer({
   })
   const prisma = prismaProvider()
   const server = httpServerFactory(app)
-  const websocketHub = websocketHubFactory({ server })
+  const websocketHub = websocketHubFactory({ server, isReady, isFollowing: () => !servicesStarted })
+  if (rollingDeploy) relay = createDeploymentRelay(websocketHub, prisma)
 
   function onSignal(signal) {
+    // Cancel an outstanding lock retry. The startup catch path closes the
+    // waiting session and listener, including a grant racing with SIGTERM.
+    startup.abort()
+    if (!servicesStarted) return
     void shutdown(signal).catch((error) => logSafeError('Server shutdown failed', error))
   }
 
@@ -93,6 +107,20 @@ export async function startServer({
       } catch (error) {
         shutdownError = error
       }
+      // Render can promote the waiting process as soon as the last committed
+      // tick drains. AI persistence must not hold the scoring lock during exit.
+      if (rollingDeploy && !shutdownError && releaseLock) {
+        const unlock = releaseLock
+        releaseLock = null
+        try { await unlock() } catch (error) { shutdownError = error }
+      }
+      // Disconnect existing sockets promptly so they can replay on the new
+      // owner even if a previous AI request is still finishing.
+      try {
+        await websocketHub.close()
+      } catch (error) {
+        shutdownError ??= error
+      }
       try {
         if (inningsSummaryStarted) await inningsSummaryWorker.stop()
       } catch (error) {
@@ -100,11 +128,6 @@ export async function startServer({
       }
       try {
         if (commentaryPersistenceStarted) await commentaryPersistenceService.stop()
-      } catch (error) {
-        shutdownError ??= error
-      }
-      try {
-        await websocketHub.close()
       } catch (error) {
         shutdownError ??= error
       }
@@ -130,7 +153,6 @@ export async function startServer({
 
   try {
     await prisma.$connect()
-    releaseLock = await acquireLock(onLockLost)
     logDiagnostic({
       event: 'db.connected',
       runtime: describeConnectionUrl(process.env.DATABASE_URL),
@@ -144,12 +166,20 @@ export async function startServer({
       process.once('SIGINT', onSignal)
       process.once('SIGTERM', onSignal)
     }
+    releaseLock = await acquireLock(onLockLost, undefined, {
+      signal: startup.signal,
+      waitMs: lockWaitMs,
+      onBusy: relay?.poll,
+      onAcquired: relay?.catchUp,
+    })
+    startup.signal.throwIfAborted()
+    if (lockLost) throw new Error('Lost simulator lock during startup')
     commentaryPersistenceStarted = true
     await commentaryPersistenceService.start('demo')
-    if (shutdownPromise || lockLost) throw new Error('Startup interrupted')
+    if (startup.signal.aborted || shutdownPromise || lockLost) throw new Error('Startup interrupted')
     inningsSummaryStarted = true
     await inningsSummaryWorker.start('demo')
-    if (shutdownPromise || lockLost) throw new Error('Startup interrupted')
+    if (startup.signal.aborted || shutdownPromise || lockLost) throw new Error('Startup interrupted')
     simulatorStartupPromise = Promise.resolve()
       .then(() => simulatorStarter('demo'))
       .then((started) => {
@@ -157,9 +187,15 @@ export async function startServer({
         return started
       })
     await simulatorStartupPromise
-    if (shutdownPromise || lockLost) throw new Error('Startup interrupted')
+    if (startup.signal.aborted || shutdownPromise || lockLost) throw new Error('Startup interrupted')
+    servicesStarted = true
+    relay = null
     console.log(`Krikbuzz Live API listening on port ${server.address().port}`)
   } catch (error) {
+    if (startup.signal.aborted) {
+      await shutdown()
+      return { server, websocketHub, shutdown: () => shutdown() }
+    }
     logSafeError('Server startup failed', error)
     logDiagnostic({
       event: 'server.startup_failed',

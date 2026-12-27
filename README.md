@@ -7,6 +7,7 @@ A mobile cricket match centre built for India AI Open 2026, Round 2. Follow the 
 ## What fans can do
 
 - Follow the scoreboard, required run rate, batting and bowling cards, current over and ball-by-ball commentary.
+- Keep watching when a new cycle starts. A ten-second banner in the scoreboard and ball-by-ball feed shows the previous winner and margin, or a tie.
 - Sign up, predict a run range before an over starts and see the live leaderboard update after settlement.
 - Join moderated match chat. Admins can review messages that need a decision.
 - Ask questions about stored match facts and read three highlights at the end of an innings.
@@ -55,7 +56,7 @@ npm.cmd run db:status
 
 The seed creates the teams, players, admin and `demo`. Repeating it can overwrite an existing admin password. For an **existing database**, generate the client, inspect `npm.cmd run db:status` and follow the [migration procedure](docs/deployment.md#database-and-release-checks). Skip seeding and skip migration deployment when current.
 
-### Start the app and sign in
+### Start the app and test login
 
 Start one server in `server/` with `npm.cmd run dev`. It starts the simulator automatically. Open another terminal at the repository root for the frontend.
 
@@ -67,7 +68,7 @@ npm.cmd run dev
 
 Open the Vite address printed in the terminal and visit `/matches/demo`. The development proxy sends `/api` and `/ws` to port 3000. Set `KRIKBUZZ_DEV_PROXY_TARGET` in the Vite shell if the API runs elsewhere. The [client template](client/.env.example) documents the public origins for split hosting. Never put a secret in a `VITE_` variable.
 
-- **Fan** — In Live, choose **Create account** under Next-over prediction. Use a dedicated local test email, name and password. The same session works in chat.
+- **Fan** — In Live, choose **Create account** under Next-over prediction. Use a dedicated local test email, name and password. Sign out, then choose **Sign in** and use the same email and password. The same session works in chat.
 - **Admin** — In a separate browser profile, open Commentary and sign in through chat with the private local seed credentials. With Gemini unset, a fan message stays in the private review queue until approved. Never publish these credentials.
 
 ## HTTP and WebSocket contracts
@@ -77,6 +78,7 @@ Use JSON request bodies. Protected routes expect `Authorization: Bearer <token>`
 | Method and path | Body or behavior | Successful response |
 |---|---|---|
 | `GET /api/health` | Public | `{"status":"ok"}` |
+| `GET /api/ready` | Public | 200 `{"status":"ready"}` when serving the stream, otherwise 503 |
 | `POST /api/auth/signup` | `{email,password,name}` | 201 `{token,user}` |
 | `POST /api/auth/login` | `{email,password}` | 200 `{token,user}` |
 | `GET /api/matches` | Public | `{matches:[...]}` |
@@ -149,8 +151,8 @@ Implemented extras include [three-highlight innings summaries](server/tests/inni
 
 ## Production and limitations
 
-The [deployment guide](docs/deployment.md) covers Vercel, Render and Supabase. Build `client/` with `npm run build` and publish `dist/`. In `server/` run `npm run db:generate`, `npm run db:status` and `npm run check:production` before `npm start`. Use one backend process.
+The [deployment guide](docs/deployment.md) covers Vercel, Render and Supabase. Build `client/` with `npm run build` and publish `dist/`. In `server/` run `npm run db:generate`, `npm run db:status` and `npm run check:production` before `npm start`. Configure one backend replica and use `/api/ready` for Render health checks. The Caddy and systemd examples are optional for self-hosting.
 
-- The simulator targets two seconds per ball. Three active intervals exceeded three seconds in a remote test. The ten-second result screen between cycles also violates a literal uninterrupted three-second requirement.
+- The simulator targets two seconds per ball across cycles. Two cycle gaps measured 2,000 and 2,004 ms in an isolated 50-client test. An earlier remote database test had three gaps over three seconds during play. Production timing still needs verification.
 - Render Free can sleep. A continuously running simulator needs a persistent host. Free model quotas and database storage also limit sustained operation.
-- Next priorities are a deployed 50-client timing test, a decision on inter-match pacing and a retention strategy that preserves replay. See [measurements and design limits](ARCHITECTURE.md#measurements-and-limits).
+- Next priorities are a deployed 50-client timing test, a supervised rolling restart and a retention strategy that preserves replay. See [measurements and design limits](ARCHITECTURE.md#measurements-and-limits).

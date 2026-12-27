@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { PreviousResult } from './PreviousResult.jsx'
 import { ArrowRight, CircleDot, Flag, Gauge, Trophy } from 'lucide-react'
 import { chaseSummary } from '../lib/cricket.js'
 import { StatusIndicator } from './StatusIndicator.jsx'
@@ -29,20 +29,6 @@ function TeamScore({ team, innings, active }) {
   )
 }
 
-function useCycleCountdown(nextCycleAt, finished) {
-  const [now, setNow] = useState(() => Date.now())
-  useEffect(() => {
-    if (!finished || !nextCycleAt) return undefined
-    const timer = setInterval(() => setNow(Date.now()), 1_000)
-    return () => clearInterval(timer)
-  }, [finished, nextCycleAt])
-
-  if (!finished || !nextCycleAt) return null
-  const deadline = Date.parse(nextCycleAt)
-  if (!Number.isFinite(deadline)) return null
-  return Math.max(0, Math.ceil((deadline - now) / 1_000))
-}
-
 function Metric({ icon: Icon, label, value }) {
   return (
     <div className="metric" role="group" aria-label={`${label}: ${value}`}>
@@ -58,7 +44,6 @@ export function Scoreboard({ match, scorecard, connectionStatus = 'disconnected'
   const finished = match.status === 'completed'
   const chase = finished ? null : chaseSummary(current)
   const inningsByTeam = new Map(scorecard.innings.map((innings) => [innings.battingTeam.id, innings]))
-  const countdown = useCycleCountdown(match.nextCycleAt, finished)
   const progress = chase && current.target > 0
     ? Math.min(100, (current.runs / current.target) * 100)
     : null
@@ -76,6 +61,7 @@ export function Scoreboard({ match, scorecard, connectionStatus = 'disconnected'
         </div>
       </div>
 
+      <PreviousResult match={match} announce />
       <div className="match-score-layout">
         <div className="match-score-main">
           <p className="innings-label">
@@ -94,11 +80,6 @@ export function Scoreboard({ match, scorecard, connectionStatus = 'disconnected'
               ? `${current.battingTeam.name} need ${chase.runsRequired} ${chase.runsRequired === 1 ? 'run' : 'runs'} from ${chase.legalBallsRemaining} balls`
               : 'Match in progress'}</span>
           </p>
-          {countdown !== null && (
-            <p className="cycle-countdown" role="timer" aria-live="off">
-              {countdown > 0 ? `Next match starts in ${countdown} ${countdown === 1 ? 'second' : 'seconds'}` : 'Next match starting…'}
-            </p>
-          )}
           {chase && progress !== null && (
             <div className="chase-progress-wrap">
               <div className="chase-progress-label"><span>Target progress</span><strong>{current.runs} / {current.target} runs</strong></div>

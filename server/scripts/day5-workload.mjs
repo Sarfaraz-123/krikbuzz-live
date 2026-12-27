@@ -213,14 +213,17 @@ export async function prepareWorkload(app, db) {
     stats.summaryCount = await db.inningsSummary.count()
     assert.equal(stats.recoveredLines, 12)
     assert.equal(stats.recoveredSummaries, 1)
-    assert.equal(stats.summaryCount, 4)
+    const completed = Math.floor(head / 12)
+    assert(completed >= 4, 'Expected two cycle transitions')
+    assert.equal(stats.summaryCount, completed)
+    const expectedSummaries = Array.from({ length: completed }, (_, i) => [Math.floor(i / 2) + 1, i % 2 + 1])
     assert.equal(await db.ball.count(), head)
     const sequences = Array.from({ length: head }, (_, i) => i + 1)
     for (const { controls } of observers) {
       assert.deepEqual(controls.points, [10, 20, 30])
       assert.deepEqual(controls.chats, ['approved', 'approved', 'approved'])
       assert.deepEqual(controls.commentary.sort((a, b) => a - b), sequences)
-      assert.deepEqual(controls.summaries.sort(), [[1, 1], [1, 2], [2, 1], [2, 2]])
+      assert.deepEqual(controls.summaries.sort(), expectedSummaries)
     }
     stats.controlStreamsVerified = observers.length
     stats.ai = aiCoordinator.getQueueSnapshot()

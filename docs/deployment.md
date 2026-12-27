@@ -28,12 +28,12 @@ Create one [Node web service](https://render.com/docs/web-services) with root `s
 | Setting | Value |
 |---|---|
 | Build command | `npm ci --include=dev && npm run db:generate` |
-| Start command | `npm run check:production && npm start` |
-| Health check | `/api/health` |
-| Runtime | `NODE_ENV=production`, `BIND_HOST=0.0.0.0` and the platform's dynamic `PORT` |
+| Start command | `npm run check:production && exec node src/server.js` |
+| Health check path | `/api/ready` |
+| Runtime | `NODE_VERSION=22.24.0` (tested), `NODE_ENV=production`, `BIND_HOST=0.0.0.0` and the platform's dynamic `PORT` |
 | Origins | `BROWSER_ORIGINS` set to the exact HTTPS Vercel production origin. Separate multiple trusted origins with commas. Omit paths, trailing slashes, wildcards and untrusted previews. |
 | Proxy | Keep `TRUST_PROXY=false`. The app supports loopback trust only for a same-machine proxy. Verify client IP attribution because users behind a shared platform proxy can share IP limits. |
-| Pacing | `DELIVERY_INTERVAL_MS=2000` and `MATCH_INTERVAL_MS=10000` |
+| Pacing | `DELIVERY_INTERVAL_MS=2000` across all cycles. Remove the obsolete `MATCH_INTERVAL_MS` setting. |
 | Diagnostics | `DIAGNOSTICS_ENABLED=false` during ordinary operation |
 
 Use the platform's [private settings and secret files](https://render.com/docs/configure-environment-variables). Configure the following values without committing or logging them.
@@ -43,7 +43,13 @@ Use the platform's [private settings and secret files](https://render.com/docs/c
 - Generate a distinct `JWT_SECRET` for this deployment. One option is `npm run jwt:init` in a separate private checkout with a new `server/.env` and blank signing key. The helper stores 48 random bytes as base64url without printing the secret. Transfer it privately to the dashboard. Preserve the key across restarts. Rotating it invalidates existing tokens.
 - Keep `GROQ_API_KEY`, `OPENROUTER_API_KEY` and `GEMINI_API_KEY` on the backend for live features. Preserve the free provider settings in [the template](../.env.example). Blank keys select data-based fallback or pending moderation. Omit seed credentials and experimental provider settings.
 
-**One writer only.** Stop any local process using the same database before starting the service. Keep one replica and disable unattended rollouts until ownership transfer is tested. [Render deploys](https://render.com/docs/deploys) can start a replacement while the previous process is still running. The advisory lock rejects the replacement during that overlap. Plan a maintenance window for an explicit stop and start, verify the old lock has been released and allow downtime. If the hosting workflow cannot provide this, use a persistent host with explicit process control. Never bypass the lock.
+### Rolling replacement
+
+Use **one replica**. Stop local simulators connected to this database. Leave automatic deployments off until you verify the first supervised rollout. The shell's `exec` passes shutdown signals directly to Node. Let Render assign `PORT` and supply [its built-in variables](https://render.com/docs/environment-variables) `RENDER=true` and `RENDER_SERVICE_ID`. Do not supply these markers on a standalone host.
+
+[Render switches traffic before it stops the old process](https://render.com/docs/deploys). The new service binds its port, then tries the same PostgreSQL session lock. During contention it follows committed scores and becomes [ready](https://render.com/docs/health-checks) only after seeing progress. It has up to 120 seconds to acquire ownership. The old process drains its in-flight tick and releases the lock on SIGTERM. The replacement catches up and starts scoring from the stored sequence. A timeout closes the waiting session and fails startup. Investigate a competing simulator, stalled database or failed shutdown before retrying. Never bypass the lock.
+
+During a supervised replacement, check continuous sequence numbers on an existing socket and on a new subscription. Confirm the replacement becomes the owner and the previous process exits. Allow connection headroom for both processes. The relay only bridges the score stream and related updates during replacement. Chat broadcasts and rate-limit counters remain local to each process. Check chat history after reconnecting.
 
 ## Vercel frontend
 
@@ -61,7 +67,7 @@ React Router needs a rewrite for direct navigation to `/matches/demo`. The follo
 
 Use the final Vercel production origin in the backend allowlist. Verify it again if the hostname changes. No server files, private environment files or provider keys belong in the browser build.
 
-## Optional self-managed host
+## Optional self-hosting with Caddy and systemd
 
 The [service unit](../deploy/krikbuzz.service), [Caddyfile](../deploy/Caddyfile) and [VM environment template](../deploy/server.env.example) are for a dedicated Linux host. These files use different binding and proxy settings from Render. Use them only with infrastructure you can run without activating billing.
 
@@ -72,6 +78,6 @@ The [service unit](../deploy/krikbuzz.service), [Caddyfile](../deploy/Caddyfile)
 
 ## Verification before sharing a link
 
-Check for exact health JSON, successful direct SPA reload, valid TLS and a WSS 101 upgrade. Exercise allowed and rejected Origins, login, a fan prediction, moderation, Ask and ordered reconnect. Confirm client IP handling and one simulator after a restart. The health endpoint checks HTTP liveness only. Verify that `lastSeq` advances independently.
+Check that `GET /api/health` returns exactly `{"status":"ok"}` and `GET /api/ready` returns 200. Verify direct SPA reload, valid TLS and a WSS 101 upgrade. Exercise allowed and rejected Origins, login, a fan prediction, moderation, Ask and ordered reconnect. Confirm client IP handling and one simulator after a restart. The health endpoint checks HTTP liveness only. Verify that `lastSeq` advances independently.
 
-Run the [timing checks](verification.md#performance-checks) on the deployed path. Check database size and egress during continuous operation. At roughly 322 bytes per historical delivery including Ball indexes, 43,200 deliveries per day would add about 14 MB/day to that relation alone. This rough sizing estimate varies with commentary, pauses, free space and other workload. Plan for storage before approaching the quota. Preserve match history.
+Run the [timing checks](verification.md#performance-checks) on the deployed path. Check database size and egress during continuous operation. At roughly 322 bytes per historical delivery including Ball indexes, 43,200 deliveries per day would add about 14 MB/day to that relation alone. This rough sizing estimate varies with commentary, free space and other workload. Plan for storage before approaching the quota. Preserve match history.

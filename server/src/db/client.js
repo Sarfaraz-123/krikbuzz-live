@@ -39,7 +39,7 @@ class MeasuredPool extends pg.Pool {
 
 export function createSessionClient() {
   getPrismaClient()
-  return new pg.Client(pool.options)
+  return new pg.Client({ ...pool.options, connectionTimeoutMillis: 5_000 })
 }
 
 // Benchmark only. The probe uses an independent, warm connection so a pool
@@ -93,8 +93,7 @@ export function getPrismaClient() {
   runtimeUrl.searchParams.delete('sslrootcert')
 
   pool = new MeasuredPool({
-    // Retain warm sessions for scoring and a concurrent worker across the
-    // ten-second pause. The pool still opens connections only on demand.
+    // Keep warm sessions for scoring and concurrent work, opening only on demand.
     min: 2,
     keepAlive: true,
     connectionString: runtimeUrl.toString(),

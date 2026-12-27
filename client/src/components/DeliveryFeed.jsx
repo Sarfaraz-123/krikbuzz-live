@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { ArrowRight, Sparkles, Trophy } from 'lucide-react'
 import { describeDelivery, formatDeliveryNotation } from '../lib/cricket.js'
+import { PreviousResult } from './PreviousResult.jsx'
 import { DeliveryIndicator } from './DeliveryIndicator.jsx'
 
 const INITIAL_DELIVERIES = 15
@@ -188,6 +189,7 @@ export function DeliveryFeed({ balls, match = null, inningsSummaries = match?.in
         </div>
         <span className="section-count">Newest first</span>
       </div>
+      <PreviousResult match={match} />
       {items.length === 0 ? (
         <p className="delivery-empty">No deliveries have been recorded for this match yet.</p>
       ) : (

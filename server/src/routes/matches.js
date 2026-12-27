@@ -1,7 +1,7 @@
 import { Router } from 'express'
 import { requireAuth, requireRole } from '../middleware/auth.js'
 import { asyncHandler, HttpError } from '../errors.js'
-import { readMatchInterval, startSimulator } from '../simulator/runner.js'
+import { startSimulator } from '../simulator/runner.js'
 import { serializeBallEvent } from '../services/ballEvent.js'
 import { parseSequence } from '../services/sequence.js'
 import { measureDatabaseOperation, runMeasuredTransaction } from '../diagnostics.js'
@@ -125,9 +125,7 @@ function formatMatch(match, includeInnings = false) {
     response.recentCycleSummaries = match.recentCycleSummaries ?? []
     response.inningsSummaries = match.inningsSummaries ?? []
     const completion = response.innings.find((innings) => innings.number === 2 && innings.status === 'completed' && innings.completedAt)
-    response.nextCycleAt = completion
-      ? new Date(new Date(completion.completedAt).getTime() + readMatchInterval()).toISOString()
-      : null
+    response.nextCycleAt = completion?.completedAt ?? null
   }
   return response
 }
@@ -219,7 +217,7 @@ export function createMatchRouter({
                'status', i."status", 'battingTeamId', i."battingTeamId",
                'battingTeam', jsonb_build_object('id', batting."id", 'name', batting."name", 'code', batting."code"),
                'runs', i."runs", 'wickets', i."wickets", 'legalBalls', i."legalBalls",
-               'target', i."target", 'result', i."result", 'completedAt', i."completedAt"
+               'target', i."target", 'result', i."result", 'completedAt', i."completedAt" AT TIME ZONE 'UTC'
              ) ORDER BY i."number" ASC) FILTER (WHERE i."id" IS NOT NULL), '[]'::jsonb) AS "innings"
       FROM "Match" AS m
       JOIN "Team" AS a ON a."id" = m."teamAId"
@@ -625,7 +623,7 @@ export function createMatchRouter({
                  'battingTeamId', i."battingTeamId",
                  'battingTeam', jsonb_build_object('id', i."battingResolvedId", 'name', i."battingResolvedName", 'code', i."battingResolvedCode"),
                  'runs', i."runs", 'wickets', i."wickets", 'legalBalls', i."legalBalls",
-                 'target', i."target", 'result', i."result", 'completedAt', i."completedAt"
+                 'target', i."target", 'result', i."result", 'completedAt', i."completedAt" AT TIME ZONE 'UTC'
                ) ORDER BY i."cycle" DESC, i."number" DESC)
                FROM recent_innings AS i
              ), '[]'::jsonb) AS "innings",

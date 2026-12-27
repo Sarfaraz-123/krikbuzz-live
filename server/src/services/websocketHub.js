@@ -92,6 +92,8 @@ function parseSubscription(requestUrl) {
 export function createWebSocketHub({
   server,
   prismaProvider = getPrismaClient,
+  isReady = () => true,
+  isFollowing = () => false,
   subscribe = subscribeToBalls,
   subscribeEvents = subscribeToMatchEvents,
   heartbeatIntervalMs = 30_000,
@@ -144,7 +146,7 @@ export function createWebSocketHub({
 
   async function readMatchHead(matchId) {
     const cached = matchHeads.get(matchId)
-    if (cached) return cached
+    if (cached && !isFollowing()) return cached
     let pending = headReads.get(matchId)
     if (!pending) {
       pending = prismaProvider().match.findUnique({
@@ -669,6 +671,10 @@ export function createWebSocketHub({
       rejectUpgrade(socket, 403, 'Origin not allowed')
       return
     }
+    if (!isReady()) {
+      rejectUpgrade(socket, 503, 'Service starting')
+      return
+    }
     const subscription = parseSubscription(request.url ?? '')
     if (subscription.error) {
       rejectUpgrade(socket, subscription.error.status, subscription.error.message)
@@ -823,5 +829,5 @@ export function createWebSocketHub({
     return closePromise
   }
 
-  return { close, getClientCount }
+  return { close, getClientCount, broadcastBall, broadcastMatchEvent, serializeCommentaryUpdate, serializeInningsSummary }
 }

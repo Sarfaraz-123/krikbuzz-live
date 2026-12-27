@@ -49,8 +49,8 @@ async function verify() {
       ...process.env, DATABASE_URL: url.href, DIRECT_URL: url.href, SUPABASE_CA_CERT_PATH: DAY5_PG_CA,
       DOTENV_CONFIG_PATH: 'logs/' + database + '.unused', JWT_SECRET: random(),
       ADMIN_EMAIL: 'moderator@example.test', ADMIN_PASSWORD: random(),
-      PORT: '0', DELIVERY_INTERVAL_MS: '2000', MATCH_INTERVAL_MS: '10000',
-      BROWSER_ORIGINS: 'http://localhost:5173', AI_COMMENTARY_FLUSH_MS: '1000', AI_COMMENTARY_BATCH_SIZE: '3',
+      PORT: '0', DELIVERY_INTERVAL_MS: '2000',
+      BROWSER_ORIGINS: 'http://localhost:5173', AI_COMMENTARY_FLUSH_MS: '6500', AI_COMMENTARY_BATCH_SIZE: '4',
       GROQ_API_KEY: '', OPENROUTER_API_KEY: '', GEMINI_API_KEY: '', DIAGNOSTICS_ENABLED: 'false',
     }
     await runChild(env, 'prisma/seed.js')

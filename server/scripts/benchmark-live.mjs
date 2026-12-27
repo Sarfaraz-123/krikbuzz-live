@@ -5,7 +5,7 @@ import WebSocket from 'ws'
 import { getPrismaClient, openDatabaseProbe } from '../src/db/client.js'
 import { flushDiagnosticLog, logDiagnostic, monotonicNs, readPoolStats } from '../src/diagnostics.js'
 import { startServer } from '../src/server.js'
-import { readMatchInterval, startSimulator, stopSimulator } from '../src/simulator/runner.js'
+import { startSimulator, stopSimulator } from '../src/simulator/runner.js'
 import { commentaryPersistence } from '../src/services/commentaryPersistence.js'
 import { commentaryQueue } from '../src/services/commentaryQueue.js'
 import { inningsSummaryService } from '../src/services/inningsSummary.js'
@@ -111,13 +111,13 @@ function analyze(lines, rows, since, head, samples, pool, started, ended) {
   const times = (records, key = 'durationMs') => distribution(records.map((r) => r[key]))
   const gaps = deliveries.slice(1).map((r, i) => ({
     seq: r.seq, ms: elapsed(r.commitAcknowledgedAtNs, deliveries[i].commitAcknowledgedAtNs),
-    pause: r.cycle !== deliveries[i].cycle ? readMatchInterval() : 0,
+    cycleTransition: r.cycle !== deliveries[i].cycle,
   }))
-  const cycles = gaps.filter((g) => g.pause)
+  const cycles = gaps.filter((g) => g.cycleTransition)
   // PostgreSQL's default createdAt is the transaction start. Report this
   // second view independently of the monotonic acknowledgement intervals.
   const starts = rows.slice(1).map((row, i) => ({ seq: row.seq, ms: row.createdAt - rows[i].createdAt,
-    pause: row.cycle !== rows[i].cycle ? readMatchInterval() : 0 }))
+    cycleTransition: row.cycle !== rows[i].cycle }))
   const checkouts = events('db.checkout').filter((e) => e.operation === 'simulator.delivery')
   const retries = events('simulator.retry_scheduled')
   const atomic = ops.filter((r) => r.step === 'atomic_delivery')
@@ -132,14 +132,14 @@ function analyze(lines, rows, since, head, samples, pool, started, ended) {
     persisted: rows.length, acknowledged: deliveries.length, receipts: live.length,
     sequenceErrors: rows.filter((row, i) => row.seq !== since + i + 1 || deliveries[i]?.seq !== row.seq).length,
     missing, duplicates, outOfOrder, mismatches, socketErrors: observers.reduce((n, o) => n + o.errors, 0),
-    activeMs: distribution(gaps.filter((g) => !g.pause).map((g) => g.ms), 3000),
-    persistedStartMs: distribution(starts.filter((g) => !g.pause).map((g) => g.ms), 3000),
-    startViolations: starts.filter((g) => g.ms - g.pause > 3000),
+    activeMs: distribution(gaps.map((g) => g.ms), 3000),
+    persistedStartMs: distribution(starts.map((g) => g.ms), 3000),
+    startViolations: starts.filter((g) => g.ms > 3000),
     allIntervalsMs: distribution(gaps.map((g) => g.ms), 3000),
     overOneSecondSequences: deliveries.filter((e) =>
       observers.some((client) => client.receipts.some((item) =>
         item.seq === e.seq && elapsed(item.ns, e.generatedAtNs) > 1000))).map((e) => e.seq),
-    cycles, unexpected: gaps.filter((g) => g.ms - g.pause > 3000),
+    cycles, unexpected: gaps.filter((g) => g.ms > 3000),
     generationToCommitMs: distribution(deliveries.map((e) => elapsed(e.commitAcknowledgedAtNs, e.generatedAtNs)), 1000),
     commitToReceiptMs: distribution(receipt, 1000), totalMs: distribution(live, 1000),
     firstAttemptToReceiptMs: distribution(includingRetries, 1000),
@@ -273,7 +273,7 @@ async function benchmark() {
         result.receipts !== rows.length * count || result.sequenceErrors || result.missing || result.duplicates ||
         result.mismatches || result.outOfOrder || result.socketErrors || result.unexpected.length || result.failures.length ||
         result.unsuccessfulTicks || result.startViolations.length || result.firstAttemptToReceiptMs.violations ||
-        (head.status === 'live' && result.tailMs > 3000)) process.exitCode = 1
+        result.tailMs > 3000 || (mixed && result.cycles.length < 2)) process.exitCode = 1
   } finally {
     workload?.stop()
     clearInterval(timer)

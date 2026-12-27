@@ -171,7 +171,7 @@ describe('match read APIs', () => {
     expect(response.body.recentCycleSummaries).toEqual([])
   })
 
-  it('derives the completed-cycle countdown from the persisted completion time', async () => {
+  it('sets the next cycle deadline to the persisted completion time', async () => {
     const completedAt = new Date('2026-12-22T12:00:00.000Z')
     const first = inningsFixture({ number: 1, status: 'completed', completedAt })
     const second = inningsFixture({ number: 2, battingTeamId: 2, battingTeam: team(2, 'Australia', 'AUS'),
@@ -183,8 +183,7 @@ describe('match read APIs', () => {
     const response = await request(app).get('/api/matches/demo')
 
     expect(response.status).toBe(200)
-    expect(Date.parse(response.body.nextCycleAt) - completedAt.getTime()).toBeGreaterThanOrEqual(500)
-    expect(Date.parse(response.body.nextCycleAt) - completedAt.getTime()).toBeLessThanOrEqual(10_000)
+    expect(Date.parse(response.body.nextCycleAt)).toBe(completedAt.getTime())
   })
 
   it('keeps a completed match on its final innings and exposes the persisted result', async () => {

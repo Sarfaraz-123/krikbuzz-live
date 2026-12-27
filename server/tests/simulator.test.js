@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 const { getPrismaClient } = vi.hoisted(() => ({ getPrismaClient: vi.fn() }))
 vi.mock('../src/db/client.js', () => ({ getPrismaClient }))
 
-const { readDeliveryInterval, readMatchInterval, startSimulator, stopSimulator } = await import('../src/simulator/runner.js')
+const { readDeliveryInterval, startSimulator, stopSimulator } = await import('../src/simulator/runner.js')
 const { subscribeToBalls, subscribeToMatchEvents } = await import('../src/services/ballBus.js')
 const { createCommentaryQueue } = await import('../src/services/commentaryQueue.js')
 
@@ -88,15 +88,6 @@ describe('simulator delivery publication', () => {
       await stopSimulator('demo')
       await queue.flush()
     }
-  })
-
-  it('uses the ten-second inter-match interval and validates configured limits', () => {
-    expect(readMatchInterval('')).toBe(10_000)
-    expect(readMatchInterval('500')).toBe(500)
-    expect(readMatchInterval('1000')).toBe(1_000)
-    expect(readMatchInterval('3000')).toBe(3_000)
-    expect(() => readMatchInterval('499')).toThrow('between 500 and 10000')
-    expect(() => readMatchInterval('10001')).toThrow('between 500 and 10000')
   })
 
   it('defaults delivery scheduling to 2000ms and validates configured cadence', () => {
@@ -187,6 +178,7 @@ describe('simulator delivery publication', () => {
     const tx = deliveryTx(match)
     const prisma = {
       match: { findUnique: vi.fn().mockResolvedValue(match) },
+      $queryRaw: vi.fn().mockResolvedValue([{ ageMs: 5_000 }]),
       $transaction: vi.fn(async (callback) => {
         const result = await callback(tx)
         await new Promise((resolve) => setTimeout(resolve, 5))
@@ -247,6 +239,7 @@ describe('simulator delivery publication', () => {
         teamA: { players: [{ id: 11, name: 'Batter', battingOrder: 1, isBowler: true }, { id: 12, name: 'Partner', battingOrder: 2, isBowler: false }] },
         teamB: { players: [{ id: 21, name: 'Bowler', battingOrder: 1, isBowler: true }] },
       }) },
+      $queryRaw: vi.fn().mockResolvedValue([{ ageMs: 5_000 }]),
       $transaction: vi.fn(async (callback) => {
         transactionCalls += 1
         if (transactionCalls <= 2) {
@@ -317,7 +310,7 @@ describe('simulator delivery publication', () => {
         if (outcome === 'rolled back') Object.assign(match, { lastSeq: 7, simulatorState: state })
         throw lostAck
       })
-      getPrismaClient.mockReturnValue({ match: { findUnique: async () => match }, $transaction: transaction })
+      getPrismaClient.mockReturnValue({ match: { findUnique: async () => match }, $transaction: transaction, $queryRaw: vi.fn().mockResolvedValueOnce([{ ageMs: 5_000 }]) })
       const received = []
       const unsubscribe = subscribeToBalls((event) => received.push(event.seq))
       const commentary = vi.fn()
@@ -373,7 +366,7 @@ describe('simulator delivery publication', () => {
           isLegal: true, isWicket: false, inningsRuns: 4, inningsWickets: 0, legalBalls: 2,
         })
         throw Object.assign(new Error('Lost query response'), { code: 'P2010' })
-      }),
+      }).mockResolvedValueOnce([{ ageMs: 5_000 }]),
     }
     getPrismaClient.mockReturnValue(prisma)
     const received = []
@@ -430,7 +423,7 @@ describe('simulator delivery publication', () => {
     expect(prisma.$transaction).toHaveBeenCalledOnce()
   })
 
-  it('persists the final result, holds the completed cycle, then starts the next cycle without resetting seq', async () => {
+  it.each([false, true])('keeps the first ball of the new cycle on schedule (restart at completion: %s)', async (restart) => {
     vi.useFakeTimers()
     const simulatorState = {
       cycle: 1,
@@ -461,9 +454,9 @@ describe('simulator delivery publication', () => {
     const tx = deliveryTx(match)
     const prisma = {
       match: { findUnique: vi.fn().mockResolvedValue(match) },
-      $queryRaw: vi.fn(async () => [{
-        matchId: 'demo', userId: 9, name: 'Fan', points: 10, predictionCount: 1, rank: 1,
-      }]),
+      $queryRaw: vi.fn(async (query, ...args) => query.join('?').includes('INSERT INTO "Ball"')
+        ? tx.$queryRaw(query, ...args)
+        : [{ matchId: 'demo', userId: 9, name: 'Fan', points: 10, predictionCount: 1, rank: 1 }]).mockResolvedValueOnce([{ ageMs: 1_250 }]),
       $transaction: vi.fn((callback) => callback(tx)),
     }
     getPrismaClient.mockReturnValue(prisma)
@@ -483,13 +476,16 @@ describe('simulator delivery publication', () => {
       resolveLeaderboard(event)
     })
 
-    await expect(startSimulator('demo', {
-      matchIntervalMs: 2_000,
-      deliveryIntervalMs: 1_000,
+    const options = {
+      deliveryIntervalMs: 2_000,
       clock: () => Date.now(),
       enqueueSummary: (job) => summaries.push({ job, publishedBallCount: events.length }),
       deliveryPicker: () => ({ batRuns: 1, extras: 0, isLegal: true, isWicket: false }),
-    })).resolves.toBe(true)
+    }
+    await expect(startSimulator('demo', options)).resolves.toBe(true)
+    await vi.advanceTimersByTimeAsync(749)
+    expect(events).toHaveLength(0)
+    await vi.advanceTimersByTimeAsync(1)
     await firstEvent
     await firstLeaderboard
     await vi.runAllTicks()
@@ -500,17 +496,25 @@ describe('simulator delivery publication', () => {
     expect(tx.writes[0].values).toContain('Australia won by 10 wickets')
     expect(tx.writes[0].saved.settled).toBe(true)
     expect(tx.$queryRaw).toHaveBeenCalledTimes(2)
-    expect(prisma.$queryRaw).toHaveBeenCalledOnce()
-    expect(prisma.$queryRaw.mock.invocationCallOrder[0]).toBeGreaterThan(tx.$queryRaw.mock.invocationCallOrder[1])
+    expect(prisma.$queryRaw).toHaveBeenCalledTimes(2)
+    expect(prisma.$queryRaw.mock.invocationCallOrder[1]).toBeGreaterThan(tx.$queryRaw.mock.invocationCallOrder[1])
     expect(leaderboardEvents[0]).toMatchObject({
       type: 'leaderboard_update', matchId: 'demo', cycle: 1, innings: 2, over: 20,
       leaderboard: [{ rank: 1, user: { id: 9, name: 'Fan' }, points: 10 }],
     })
     expect(tx.innings.create).not.toHaveBeenCalled()
 
-    await vi.advanceTimersByTimeAsync(1_999)
+    if (restart) {
+      await stopSimulator('demo')
+      await vi.advanceTimersByTimeAsync(800)
+      expect(match.status).toBe('completed')
+      prisma.$queryRaw.mockResolvedValueOnce([{ ageMs: 800 }])
+      await expect(startSimulator('demo', options)).resolves.toBe(true)
+    }
+    await vi.advanceTimersByTimeAsync(restart ? 1_199 : 1_999)
     expect(events).toHaveLength(1)
-    expect(match).toMatchObject({ status: 'completed', currentCycle: 1, lastSeq: 10 })
+    expect(match).toMatchObject({ status: 'live', currentCycle: 2, lastSeq: 10 })
+    expect(tx.innings.create).toHaveBeenCalledOnce()
 
     let resolveSecondEvent
     const secondEvent = new Promise((resolve) => { resolveSecondEvent = resolve })
@@ -523,6 +527,8 @@ describe('simulator delivery publication', () => {
     await vi.advanceTimersByTimeAsync(1)
     await secondEvent
     expect(events[1]).toMatchObject({ seq: 11, cycle: 2, innings: 1, totalRuns: 1 })
+    expect(summaries).toHaveLength(1)
+    expect(tx.innings.create).toHaveBeenCalledOnce()
     expect(match).toMatchObject({ status: 'live', currentCycle: 2, lastSeq: 11 })
     expect(match.simulatorState).toMatchObject({ cycle: 2, inningsNumber: 1, runs: 1, wickets: 0, legalBalls: 1 })
 

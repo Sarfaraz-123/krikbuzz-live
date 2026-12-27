@@ -32,7 +32,6 @@ export function validateRuntime(env, port = Number(env.PORT || 3000)) {
           Date.parse(certificate.validFrom) > Date.now()) problems.push('SUPABASE_CA_CERT_PATH')
     } catch { problems.push('SUPABASE_CA_CERT_PATH') }
     if (env.DELIVERY_INTERVAL_MS && env.DELIVERY_INTERVAL_MS !== '2000') problems.push('DELIVERY_INTERVAL_MS')
-    if (env.MATCH_INTERVAL_MS && env.MATCH_INTERVAL_MS !== '10000') problems.push('MATCH_INTERVAL_MS')
   }
   if (problems.length) {
     const error = new Error('Missing or invalid settings for ' + problems.join(', '))

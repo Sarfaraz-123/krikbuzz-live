@@ -151,14 +151,14 @@ async function report() {
     if (e.event === 'websocket.broadcast') d.sent = e.broadcastCompletedAtNs
   }
   const events = [...details.values()]
-  const intervals = [], pauses = []
+  const intervals = [], transitions = []
   for (const [i, d] of events.entries()) {
     if (!d.commit || !d.sent || !d.ball || !d.commentary_update || !d.ready) errors.add('incomplete_timing')
     if (d.ready && d.sent && d.ready < BigInt(d.sent)) errors.add('commentary_before_score')
     if (i && d.commit && events[i - 1].commit) {
       const gap = ms(events[i - 1].commit, d.commit)
-      if (rows[i]?.cycle !== rows[i - 1]?.cycle) pauses.push(round(gap))
-      else intervals.push(gap)
+      if (rows[i]?.cycle !== rows[i - 1]?.cycle) transitions.push(round(gap))
+      intervals.push(gap)
     }
   }
   const timings = (from, to, limit) => stats(events.map((d) => {
@@ -180,7 +180,7 @@ async function report() {
     percent: round(genuine * 100 / rows.length), fallback: sources.fallback || 0, pending: sources.pending || 0,
     unverified: sources.unverified || 0, providers, retries,
     scoresWhileAwaitingAI: events.filter((d) => calls.some((c) => c.start < d.sent && d.sent < c.end)).length,
-    activeIntervalsMs: stats(intervals, 3000), cyclePausesMs: pauses,
+    activeIntervalsMs: stats(intervals, 3000), cycleTransitionsMs: transitions,
     generationToCommitMs: timings('generated', 'commit'), commitToBroadcastMs: timings('commit', 'sent'),
     generationToBroadcastMs: timings('generated', 'sent', 1000), commitToReceiptMs: timings('commit', 'ball'),
     generationToReceiptMs: timings('generated', 'ball', 1000),
@@ -194,7 +194,7 @@ async function report() {
 async function run() {
   if (!process.argv.includes('--live') || !process.env.GROQ_API_KEY || !process.env.OPENROUTER_API_KEY ||
       config.batchSize < 4 || config.flushMs < 6000 || config.concurrency !== 1 ||
-      Number(process.env.DELIVERY_INTERVAL_MS || 2000) !== 2000 || Number(process.env.MATCH_INTERVAL_MS || 10000) !== 10000) {
+      Number(process.env.DELIVERY_INTERVAL_MS || 2000) !== 2000) {
     throw new Error('Check live opt-in, keys, batching and pacing')
   }
   process.env.DIAGNOSTICS_ENABLED = 'true'

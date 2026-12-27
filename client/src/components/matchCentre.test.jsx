@@ -356,13 +356,28 @@ describe('match-centre presentation', () => {
     expect(render(<MessagePanel kind="error">Try again.</MessagePanel>)).toContain('Try again.')
   })
 
+  it('shows only the immediate previous result in both panels for ten seconds, independent of live play', () => {
+    function panels(age, cycle = 1) {
+      const previous = { cycle, status: 'completed', result: 'India won by 17 runs',
+        completedAt: new Date(Date.now() - age).toISOString(), innings: [] }
+      const match = { ...demoMatch, currentCycle: 2, recentCycleSummaries: [previous] }
+      return render(<><Scoreboard match={match} scorecard={demoScorecard} /><DeliveryFeed match={match} balls={[]} /></>)
+    }
+    const html = panels(5_000)
+    expect(html).toContain('Live scoreboard')
+    expect(html.match(/Previous match · Cycle 1/g)).toHaveLength(2)
+    expect(html.match(/<strong>India won by 17 runs<\/strong>/g)).toHaveLength(2)
+    expect(panels(10_000)).not.toContain('previous-result')
+    expect(panels(1_000, 0)).not.toContain('previous-result')
+  })
+
   it('renders completed match state and its result', () => {
-    const match = { ...matchDetailFixtures.get('demo-classic'), nextCycleAt: new Date(Date.now() + 10_000).toISOString() }
+    const match = { ...matchDetailFixtures.get('demo-classic'), nextCycleAt: new Date().toISOString() }
     const scorecard = scorecardFixtures.get('demo-classic')
     const html = render(<Scoreboard match={match} scorecard={scorecard} connectionStatus="connected" />)
     expect(html).toContain('Match completed')
     expect(html).toContain('Final scoreboard')
-    expect(html).toContain('Next match starts in')
+    expect(html).not.toContain('Next match starts in')
     expect(html).toContain('India won by 17 runs')
     expect(html).toContain('India won by 17 runs')
     expect(html).toContain('168/7')

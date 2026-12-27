@@ -1,8 +1,11 @@
+import { setTimeout as delay } from 'node:timers/promises'
 import { createSessionClient } from './client.js'
 
-// The process serving demo owns the simulator, recovery workers and socket hub.
+// Only the owner may run the simulator and recovery workers.
 // Use a dedicated PostgreSQL session. Prisma pool queries can switch sessions.
-export async function acquireSimulatorLock(onLost, client = createSessionClient()) {
+export async function acquireSimulatorLock(onLost, client = createSessionClient(), {
+  waitMs = 0, retryMs = 250, onBusy, onAcquired, signal,
+} = {}) {
   let held = false
   let ended = false
   let heartbeat
@@ -17,13 +20,31 @@ export async function acquireSimulatorLock(onLost, client = createSessionClient(
   client.on('end', lost)
   try {
     await client.connect()
-    const { rows } = await client.query('SELECT pg_try_advisory_lock(1263683660, 1) AS acquired')
-    if (ended || !rows[0]?.acquired) {
-      const error = new Error('Another process owns the demo simulator or the database session was lost')
+    const deadline = performance.now() + waitMs
+    do {
+      signal?.throwIfAborted()
+      const { rows } = await client.query({
+        text: 'SELECT pg_try_advisory_lock(1263683660, 1) AS acquired',
+        query_timeout: 5_000,
+      })
+      if (ended) break
+      if (rows[0]?.acquired) {
+        await onAcquired?.(client)
+        if (ended) break
+        held = true
+        break
+      }
+      if (performance.now() >= deadline) break
+      await onBusy?.(client)
+      const remaining = deadline - performance.now()
+      if (remaining <= 0) break
+      await delay(Math.min(retryMs, remaining), undefined, { signal })
+    } while (!ended && performance.now() < deadline)
+    if (!held) {
+      const error = new Error('Simulator lock unavailable after bounded wait')
       error.code = 'SIMULATOR_LOCK_UNAVAILABLE'
       throw error
     }
-    held = true
   } catch (error) {
     await client.end().catch(() => {})
     throw error

@@ -14,9 +14,6 @@ import { createInningsState } from './state.js'
 const DEFAULT_DELIVERY_INTERVAL_MS = 2_000
 const MIN_DELIVERY_INTERVAL_MS = 500
 const MAX_DELIVERY_INTERVAL_MS = 3_000
-const DEFAULT_MATCH_INTERVAL_MS = 10_000
-const MIN_MATCH_INTERVAL_MS = 500
-const MAX_MATCH_INTERVAL_MS = 10_000
 const MIN_RETRY_DELAY_MS = 1_000
 const MAX_RETRY_DELAY_MS = 2_000
 const runners = new Map()
@@ -44,15 +41,6 @@ function scheduleRetry(runner, matchId, operation, error) {
     prismaCode: typeof error?.code === 'string' ? error.code : null,
   })
   return retryDelayMs
-}
-
-export function readMatchInterval(value = process.env.MATCH_INTERVAL_MS) {
-  if (value === undefined || value === '') return DEFAULT_MATCH_INTERVAL_MS
-  const interval = Number(value)
-  if (!Number.isSafeInteger(interval) || interval < MIN_MATCH_INTERVAL_MS || interval > MAX_MATCH_INTERVAL_MS) {
-    throw new RangeError(`MATCH_INTERVAL_MS must be an integer between ${MIN_MATCH_INTERVAL_MS} and ${MAX_MATCH_INTERVAL_MS}`)
-  }
-  return interval
 }
 
 export function readDeliveryInterval(value = process.env.DELIVERY_INTERVAL_MS) {
@@ -319,16 +307,12 @@ async function persistNextCycle(matchId, playersByTeam) {
       where: { id: matchId },
       data: { currentCycle: cycle, simulatorState, status: 'live' },
     }), { operation: 'simulator.cycle_init', operationId, step: 'match_cycle_state_update', matchId })
-    return cycle
+    return { ...match, currentCycle: cycle, simulatorState, status: 'live' }
   }, { operation: 'simulator.cycle_init', operationId, matchId })
 }
 
 export async function startSimulator(matchId = 'demo', options = {}) {
   if (runners.has(matchId)) return false
-  const matchIntervalMs = options.matchIntervalMs ?? readMatchInterval()
-  if (!Number.isSafeInteger(matchIntervalMs) || matchIntervalMs < MIN_MATCH_INTERVAL_MS || matchIntervalMs > MAX_MATCH_INTERVAL_MS) {
-    throw new RangeError(`matchIntervalMs must be an integer between ${MIN_MATCH_INTERVAL_MS} and ${MAX_MATCH_INTERVAL_MS}`)
-  }
   const deliveryIntervalMs = options.deliveryIntervalMs ?? readDeliveryInterval()
   if (!Number.isSafeInteger(deliveryIntervalMs) || deliveryIntervalMs < 1) throw new RangeError('deliveryIntervalMs must be a positive integer')
   const clock = options.clock ?? monotonicNow
@@ -360,12 +344,6 @@ export async function startSimulator(matchId = 'demo', options = {}) {
       include: {
         teamA: { select: { players: { select: { id: true, name: true, battingOrder: true, isBowler: true } } } },
         teamB: { select: { players: { select: { id: true, name: true, battingOrder: true, isBowler: true } } } },
-        innings: {
-          where: { number: 2, status: 'completed' },
-          orderBy: { cycle: 'desc' },
-          take: 1,
-          select: { cycle: true, completedAt: true },
-        },
       },
     })
     runner.inFlight = initialLoad
@@ -376,6 +354,17 @@ export async function startSimulator(matchId = 'demo', options = {}) {
     })
     if (!initialMatch?.simulatorState) throw new Error(`Match ${matchId} has no simulator state; run the seed first`)
     runner.expectedSeq = initialMatch.lastSeq
+    if (initialMatch.lastSeq > 0) {
+      // Ball.createdAt uses the database's local timestamp without a zone.
+      // Measure age on that clock so timezone offsets cannot add a full tick.
+      runner.inFlight = prisma.$queryRaw`
+        SELECT EXTRACT(EPOCH FROM LOCALTIMESTAMP - "createdAt")::float8 * 1000 AS "ageMs"
+        FROM "Ball" WHERE "matchId" = ${matchId} AND seq = ${initialMatch.lastSeq}
+      `
+      const [head] = await runner.inFlight
+      if (!Number.isFinite(head?.ageMs)) throw new Error('Simulator head delivery missing')
+      runner.lastSuccessfulTickStartedAt = clock() - Math.max(0, head.ageMs)
+    }
     runner.playerNames = new Map([
       ...initialMatch.teamA.players.map((player) => [player.id, player.name]),
       ...initialMatch.teamB.players.map((player) => [player.id, player.name]),
@@ -388,7 +377,7 @@ export async function startSimulator(matchId = 'demo', options = {}) {
     runners.delete(matchId)
     throw error
   } finally {
-    if (runner.inFlight === initialLoad) runner.inFlight = null
+    runner.inFlight = null
   }
   if (runner.stopped) {
     runners.delete(matchId)
@@ -426,19 +415,19 @@ export async function startSimulator(matchId = 'demo', options = {}) {
     const completedAt = runner.lastCompletionAt
     let retryDelayMs = null
     try {
-      const transitionedCycle = await persistNextCycle(matchId, runner.playersByTeam)
+      const nextMatch = await persistNextCycle(matchId, runner.playersByTeam)
       runner.retryAttempt = 0
-      if (transitionedCycle) {
-        runner.waitingForNextCycle = false
+      runner.waitingForNextCycle = false
+      if (nextMatch) {
+        // The committed snapshot can use the ordinary guarded write path.
+        runner.cachedMatch = nextMatch
         logDiagnostic({
           event: 'simulator.cycle_initialized', matchId,
-          cycle: transitionedCycle,
+          cycle: nextMatch.currentCycle,
           cycleInitializationMs: Number((clock() - operationStartedAt).toFixed(2)),
           timeSinceCompletionMs: completedAt == null ? null : Number((operationStartedAt - completedAt).toFixed(2)),
-          configuredIntervalMs: matchIntervalMs,
+          configuredIntervalMs: deliveryIntervalMs,
         })
-      } else {
-        runner.waitingForNextCycle = false
       }
     } catch (error) {
       runner.failureSinceLastCommit = true
@@ -449,7 +438,7 @@ export async function startSimulator(matchId = 'demo', options = {}) {
       runner.busy = false
       runner.inFlight = null
       if (!runner.stopped) {
-        if (runner.waitingForNextCycle) runner.timer = setTimeout(beginNextCycle, retryDelayMs ?? matchIntervalMs)
+        if (runner.waitingForNextCycle) runner.timer = setTimeout(beginNextCycle, retryDelayMs ?? 0)
         else scheduleDeliveryTick(retryDelayMs ?? 0)
       }
     }
@@ -493,7 +482,7 @@ export async function startSimulator(matchId = 'demo', options = {}) {
             failureSinceLastCommit: runner.failureSinceLastCommit,
           }
           logDiagnostic(diagnostic)
-          if (gapMs > 3_000 + (gapPhase === 'cycle_transition' ? matchIntervalMs : 0)) {
+          if (gapMs > 3_000) {
             console.warn(`Simulator ${matchId} persisted-delivery gap was ${Math.round(gapMs)}ms phase=${gapPhase} cycle=${result.cycle} innings=${result.innings} afterTransactionFailure=${runner.failureSinceLastCommit}`)
           }
         }
@@ -558,8 +547,8 @@ export async function startSimulator(matchId = 'demo', options = {}) {
       runner.busy = false
       runner.inFlight = null
       if (!runner.stopped) {
-        if (runner.waitingForNextCycle) runner.lastCompletionAt = clock()
-        if (runner.waitingForNextCycle) runner.timer = setTimeout(beginNextCycle, retryDelayMs ?? matchIntervalMs)
+        // Initialize the next innings immediately. Its first ball uses the same tick deadline.
+        if (runner.waitingForNextCycle) runner.timer = setTimeout(beginNextCycle, retryDelayMs ?? 0)
         else scheduleDeliveryTick(retryDelayMs ?? 0)
       }
     }
@@ -578,14 +567,11 @@ export async function startSimulator(matchId = 'demo', options = {}) {
     return operation
   }
 
-  const completedInnings = initialMatch.innings?.find((innings) => innings.cycle === initialMatch.currentCycle)
   if (initialMatch.status === 'completed') {
     runner.waitingForNextCycle = true
-    const completedAt = completedInnings?.completedAt ? new Date(completedInnings.completedAt).getTime() : Date.now()
-    const remaining = Math.max(0, matchIntervalMs - Math.max(0, Date.now() - completedAt))
-    runner.timer = setTimeout(beginNextCycle, remaining)
+    runner.timer = setTimeout(beginNextCycle, 0)
   } else {
-    void tick()
+    scheduleDeliveryTick()
   }
   return true
 }

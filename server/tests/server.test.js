@@ -54,7 +54,61 @@ describe('HTTP server lifecycle', () => {
     expect(prismaProvider).not.toHaveBeenCalled()
   })
 
-  it('refuses a second owner before listening or starting background work', async () => {
+  it('gates readiness on live progress and catches up before starting the next writer', async () => {
+    process.env.JWT_SECRET = 'test-only-server-handoff'
+    const calls = []
+    const noop = async () => {}
+    const player = { id: 1, name: 'Player' }
+    let head = 5
+    const client = {
+      async query({ text, values }) {
+        if (text.includes('FROM "Match"')) return { rows: [{ lastSeq: head, summary: 0 }] }
+        if (!text.includes('FROM "Ball" b') || values[0] === head) return { rows: [] }
+        return { rows: [{ seq: head, cycle: 2, innings: 1, matchId: 'demo', createdAt: new Date(),
+          striker: player, nonStriker: player, bowler: player, batRuns: 1, extras: 0 }] }
+      },
+    }
+    let server
+    const request = (path) => fetch(`http://127.0.0.1:${server.address().port}/api/${path}`)
+    const app = await startServer({
+      port: 0, host: '127.0.0.1', rollingDeploy: true, installSignalHandlers: false,
+      prismaProvider: () => ({ $connect: noop }), disconnect: noop,
+      httpServerFactory(handler) {
+        server = createServer(handler)
+        runningServers.add(server)
+        return server
+      },
+      websocketHubFactory: () => ({ close: noop, broadcastBall: (event) => calls.push(event.seq) }),
+      acquireLock: async (_lost, _session, { waitMs, onBusy, onAcquired }) => {
+        expect(waitMs).toBe(120_000)
+        expect(await (await request('health')).text()).toBe('{"status":"ok"}')
+        await onBusy(client)
+        expect((await request('ready')).status).toBe(503)
+        expect((await request('matches')).status).toBe(503)
+        head++
+        await onBusy(client)
+        await onBusy(client)
+        expect((await request('ready')).status).toBe(200)
+        expect(calls).toEqual([6])
+        head++
+        await onAcquired(client)
+        return async () => { calls.push('release') }
+      },
+      simulatorStarter: async () => { calls.push('start'); return true },
+      simulatorStopper: async () => { calls.push('stop') },
+      commentaryPersistenceService: { start: () => calls.push('recovery'), stop: () => calls.push('drain') },
+      inningsSummaryWorker: { start: noop, stop: noop },
+    })
+    try {
+      expect(await (await request('ready')).json()).toEqual({ status: 'ready' })
+      expect(calls).toEqual([6, 7, 'recovery', 'start'])
+    } finally {
+      await app.shutdown()
+    }
+    expect(calls.slice(-3)).toEqual(['stop', 'release', 'drain'])
+  })
+
+  it('closes the listener on lock rejection before starting background work', async () => {
     process.env.JWT_SECRET = 'test-only-second-server'
     const start = vi.fn()
     const disconnect = vi.fn()
@@ -130,7 +184,7 @@ describe('HTTP server lifecycle', () => {
     expect(httpServer.listening).toBe(true)
     expect(calls).toEqual(['connect', 'lock', 'commentary-start', 'summary-start', 'simulator-start:true'])
     await started.shutdown()
-    expect(calls).toEqual(['connect', 'lock', 'commentary-start', 'summary-start', 'simulator-start:true', 'simulator-stop', 'summary-stop', 'commentary-stop', 'websocket-close', 'unlock', 'disconnect'])
+    expect(calls).toEqual(['connect', 'lock', 'commentary-start', 'summary-start', 'simulator-start:true', 'simulator-stop', 'websocket-close', 'summary-stop', 'commentary-stop', 'unlock', 'disconnect'])
     expect(httpServer.listening).toBe(false)
   })
 

@@ -1,21 +1,85 @@
-# Secrets and local environment
+# Machine-local configuration. Keep the reviewed examples.
 .env
 .env.*
+*.env
+*.env.*
 !.env.example
+!deploy/server.env.example
+*.local
+.npmrc
+.vercel/
+.render/
 
-# Dependencies and build output
-node_modules/
-client/dist/
-server/generated/
-
-# Logs and local editor files
-*.log
-server/logs/
+# Certificates, private keys and credential stores
 server/certs/
-.DS_Store
-.idea/
-.vscode/
+*.pem
+*.crt
+*.key
+*.p12
+*.pfx
+*.jks
 
-# Prisma local artifacts
-server/prisma/dev.db
-server/prisma/dev.db-journal
+# Dependencies, generated clients and build output
+node_modules/
+dist/
+dist-ssr/
+build/
+server/generated/
+coverage/
+.nyc_output/
+*.lcov
+*.tsbuildinfo
+playwright-report/
+test-results/
+
+# Package manager, build and test caches
+.npm/
+.pnpm-store/
+.vite/
+.vite-temp/
+.vitest/
+.cache/
+.eslintcache
+.stylelintcache
+
+# Local logs, profiles and benchmark output
+logs/
+*.log
+*.log.*
+*.jsonl
+*.heapsnapshot
+*.cpuprofile
+*.pid
+benchmark-*.json
+diagnostics*.json
+report.*.json
+
+# Local databases and exports. Prisma SQL migrations belong in Git.
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+*.sqlite-*
+*.dump
+*.backup
+*.sql.gz
+*.sql.zip
+*.sql
+!server/prisma/migrations/*/migration.sql
+
+# Local tooling and OS/editor metadata
+.DS_Store
+Thumbs.db
+Desktop.ini
+.idea/
+.vscode/*
+!.vscode/extensions.json
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+*.tmp
+*.bak
+*.exe
+/node-v*-*/

@@ -22,6 +22,12 @@ Try “Who is the top scorer?”, “भारत का स्कोर क्�
 
 Use HTTPS or localhost. [Browser speech recognition](https://developer.mozilla.org/en-US/docs/Web/API/SpeechRecognition) may process audio through an external service. Krikbuzz stores no recordings and sends only submitted question text to its API. It remembers the input language on this device. [Speech playback](https://developer.mozilla.org/en-US/docs/Web/API/SpeechSynthesis) depends on available voices. Typing works without either feature. See the [voice checks](docs/verification.md#voice-ask-the-match).
 
+## Offline app and scorecard
+
+The production client is installable as a PWA. Its service worker caches the built app shell and static assets; the latest successfully loaded public match and scorecard snapshots are saved per match in browser storage. When a saved scorecard is available offline, `/matches/demo` continues to show it after a refresh with an **Offline — Last updated at** timestamp. Authentication data, chat, predictions and API responses are not part of the service-worker cache.
+
+Open the match while online at least once on each device to save its scorecard. While offline, scorecard viewing remains available; asking questions, signing in, predictions, chat and moderation are disabled. After reconnecting, the match session fetches current snapshots and resumes the existing ordered WebSocket replay from the last locally processed delivery.
+
 ## Design and repository
 
 React and Vite build the responsive client. Express serves REST and `ws` handles replay and live updates on the same Node.js server. PostgreSQL stores the match history and enforces uniqueness. Prisma manages the schema and queries, with parameterized SQL for atomic scoring. AI work runs after score publication. See [Architecture](ARCHITECTURE.md) for diagrams, timing evidence and scaling trade-offs.
@@ -124,6 +130,10 @@ Set-Location ..
 .\client\node_modules\.bin\oxlint.cmd --deny-warnings server/src server/tests server/scripts server/prisma/seed.js server/prisma7.config.ts
 git diff --check
 ```
+
+### PWA installation and offline recovery
+
+From `client/`, run `npm.cmd run build` and `npm.cmd run preview -- --host 127.0.0.1`. Open the printed localhost URL, visit `/matches/demo` while online and wait for the stream to connect. Install Krikbuzz from the browser’s install control or menu. In browser developer tools, switch the network to **Offline**, refresh `/matches/demo`, and confirm the last scorecard remains visible with its offline timestamp. Confirm that Ask, sign-in, prediction, chat and moderation submissions are disabled. Restore the network and verify the stream returns to connected, missed deliveries appear in order, and the score does not double-count. Use localhost or HTTPS; service-worker registration is enabled in production builds, not Vite development mode.
 
 For load tests on a **dedicated development instance**, set `DIAGNOSTICS_ENABLED=true` before starting the server. Leave AI keys blank. Run these checks from another PowerShell terminal in `server/`.
 

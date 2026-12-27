@@ -1,6 +1,7 @@
 import { createMatchConnection } from './matchConnection.js'
 import { validChatMessage, validCommentaryUpdate, validInningsSummary, validSyncError, validLeaderboardUpdate } from './matchProtocol.js'
 import { formatOvers } from './cricket.js'
+import { loadCachedScorecard, saveCachedScorecard } from './scorecardCache.js'
 
 const RECENT_BALL_COUNT = 50
 
@@ -178,6 +179,7 @@ export class MatchSyncSession {
       historyLoading: false,
       syncVersion: 0,
       leaderboardUpdate: null,
+      cacheUpdatedAt: null,
     }
   }
 
@@ -203,6 +205,30 @@ export class MatchSyncSession {
     this.running = true
     const epoch = ++this.epoch
     this.abortController = new AbortController()
+    if (!this.state.match || !this.state.scorecard) {
+      const cached = loadCachedScorecard(this.matchId)
+      if (cached) {
+        this.matchWatermark = cached.match.lastSeq
+        this.scorecardWatermark = cached.scorecard.lastSeq
+        this.streamCursor = Math.min(this.matchWatermark, this.scorecardWatermark)
+        this.publish({
+          match: cached.match,
+          scorecard: cached.scorecard,
+          matchWatermark: this.matchWatermark,
+          scorecardWatermark: this.scorecardWatermark,
+          streamCursor: this.streamCursor,
+          cacheUpdatedAt: cached.updatedAt,
+          inningsSummaries: mergeInningsSummaries(this.state.inningsSummaries, cached.match.inningsSummaries ?? []),
+        })
+      }
+    }
+    if (globalThis.navigator?.onLine === false) {
+      this.publish({
+        status: this.state.match && this.state.scorecard ? 'disconnected' : 'error',
+        error: this.state.match && this.state.scorecard ? null : new Error('You are offline and no saved scorecard is available on this device.'),
+      })
+      return
+    }
     this.publish({ status: 'loading', error: null, historyError: null, historyLoading: false })
     void this.loadInitial(epoch)
   }
@@ -210,6 +236,7 @@ export class MatchSyncSession {
   async loadInitial(epoch) {
     try {
       const signal = this.abortController.signal
+      const replayFrom = this.state.match && this.state.scorecard ? this.streamCursor : null
       const { match, scorecard } = await fetchCycleAlignedSnapshots(this.api, this.matchId, signal)
       if (!this.isCurrent(epoch)) return
       if (!validSeq(match.lastSeq) || !validSeq(scorecard.lastSeq)) throw new Error('A match snapshot has an invalid sequence watermark.')
@@ -224,7 +251,7 @@ export class MatchSyncSession {
         nextScorecard = scorecard
         this.scorecardWatermark = scorecard.lastSeq
       }
-      const requestedCursor = Math.min(this.matchWatermark, this.scorecardWatermark)
+      const requestedCursor = replayFrom ?? Math.min(this.matchWatermark, this.scorecardWatermark)
       this.streamCursor = Math.max(this.streamCursor, requestedCursor)
       this.publish({
         status: 'connecting',
@@ -236,6 +263,11 @@ export class MatchSyncSession {
         streamCursor: this.streamCursor,
         error: null,
       })
+      this.cacheSnapshots(nextMatch, nextScorecard)
+      if (globalThis.navigator?.onLine === false) {
+        this.publish({ status: 'disconnected' })
+        return
+      }
 
       const historySince = Math.max(0, requestedCursor - RECENT_BALL_COUNT)
       this.historySince = historySince
@@ -387,6 +419,7 @@ export class MatchSyncSession {
         scorecardWatermark: this.scorecardWatermark,
         error: null,
       })
+      this.cacheSnapshots(nextMatch, nextScorecard)
     }).finally(() => {
       if (this.refreshPromise === operation) this.refreshPromise = null
     })
@@ -463,6 +496,13 @@ export class MatchSyncSession {
       balls: mergeBalls(this.state.balls, [appliedEvent]),
       historyError: null,
     })
+    this.cacheSnapshots(match, scorecard)
+  }
+
+  cacheSnapshots(match, scorecard) {
+    if (!match || !scorecard) return
+    const updatedAt = new Date().toISOString()
+    if (saveCachedScorecard(match, scorecard, updatedAt)) this.publish({ cacheUpdatedAt: updatedAt })
   }
 
   async retry() {
@@ -476,6 +516,13 @@ export class MatchSyncSession {
     this.refreshPromise = null
     this.publish({ status: 'loading', error: null, historyError: null, historyLoading: false })
     await this.loadInitial(epoch)
+  }
+
+  pause() {
+    if (!this.running) return
+    this.connection?.stop()
+    this.connection = null
+    this.publish({ status: 'disconnected' })
   }
 
   stop() {

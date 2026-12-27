@@ -10,8 +10,15 @@ import { ChatPanel } from '../components/ChatPanel.jsx'
 import { AskMatchPanel } from '../components/AskMatchPanel.jsx'
 import { useMatchSync } from '../lib/useMatchSync.js'
 
-function RetryButton({ onRetry }) {
-  return <button className="inline-retry" type="button" onClick={onRetry}><RotateCw size={14} aria-hidden="true" /> Retry connection</button>
+function RetryButton({ onRetry, disabled = false }) {
+  return <button className="inline-retry" type="button" onClick={onRetry} disabled={disabled}><RotateCw size={14} aria-hidden="true" /> Retry connection</button>
+}
+
+function formatUpdatedAt(value) {
+  const date = new Date(value)
+  return Number.isFinite(date.getTime())
+    ? new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }).format(date)
+    : 'time unavailable'
 }
 
 function MatchDetailSkeleton() {
@@ -24,8 +31,9 @@ function MatchDetailSkeleton() {
   )
 }
 
-export function MatchDetailView({ match, scorecard, balls = [], status, error, historyError, historyLoading, syncVersion = 0, leaderboardUpdate = null, session, onRetry, onRetryHistory }) {
+export function MatchDetailView({ match, scorecard, balls = [], status, error, historyError, historyLoading, syncVersion = 0, leaderboardUpdate = null, session, isOnline = true, cacheUpdatedAt, onRetry, onRetryHistory }) {
   const [activeView, setActiveView] = useState('live')
+  const offline = !isOnline
   if (!match || !scorecard) {
     const missing = error?.status === 404
     return (
@@ -34,7 +42,7 @@ export function MatchDetailView({ match, scorecard, balls = [], status, error, h
         {status === 'loading' ? <MatchDetailSkeleton /> : (
           <MessagePanel kind="error" title={missing ? 'Match not found' : 'Match data unavailable'}>
             {error?.message ?? 'The match service did not return both match snapshots.'}
-            <RetryButton onRetry={onRetry} />
+            <RetryButton onRetry={onRetry} disabled={offline} />
           </MessagePanel>
         )}
       </main>
@@ -58,12 +66,19 @@ export function MatchDetailView({ match, scorecard, balls = [], status, error, h
         </div>
         <div className="detail-title-status">
           {stale && <span className="fixture-code"><ShieldCheck size={15} aria-hidden="true" /> Scores may be stale</span>}
-          {(status === 'disconnected' || status === 'error') && <RetryButton onRetry={onRetry} />}
+          {(status === 'disconnected' || status === 'error') && <RetryButton onRetry={onRetry} disabled={offline} />}
         </div>
       </section>
 
+      {offline && <p className="offline-scorecard-note" role="status">
+        {cacheUpdatedAt
+          ? `Offline — Last updated at ${formatUpdatedAt(cacheUpdatedAt)}. Network actions are unavailable until you reconnect.`
+          : 'Offline — The current scorecard is not saved for offline use on this device.'}
+      </p>}
       {error && status !== 'connected' && status !== 'synchronizing' && (
-        <p className="connection-warning" role="status">{error.message} Current data is retained while the connection retries.</p>
+        <p className="connection-warning" role="status">{error.message} {offline
+          ? 'The saved scorecard remains available until you reconnect.'
+          : 'Current data is retained while the connection retries.'}</p>
       )}
       <Scoreboard match={match} scorecard={scorecard} connectionStatus={status} />
 
@@ -77,17 +92,17 @@ export function MatchDetailView({ match, scorecard, balls = [], status, error, h
       <div className="detail-columns">
         <section className="view-panel live-panel" id="match-panel-live" data-active={activeView === 'live'} aria-label="Live match view">
           <CurrentOver balls={balls} match={match} onViewCommentary={() => setActiveView('commentary')} />
-          <PredictionPanel match={match} scorecard={scorecard} balls={balls} syncVersion={syncVersion} leaderboardUpdate={leaderboardUpdate} />
+          <PredictionPanel match={match} scorecard={scorecard} balls={balls} syncVersion={syncVersion} leaderboardUpdate={leaderboardUpdate} offline={offline} />
         </section>
         <section className="view-panel scorecard-panel" id="match-panel-scorecard" data-active={activeView === 'scorecard'} aria-label="Scorecard view">
           <Scorecard scorecard={scorecard} />
         </section>
         <section className="view-panel commentary-panel" id="match-panel-commentary" data-active={activeView === 'commentary'} aria-label="Commentary view">
           <DeliveryFeed balls={balls} match={match} inningsSummaries={match.inningsSummaries ?? []} />
-          {historyError && <p className="history-warning" role="status">Recent delivery history could not be loaded. Live deliveries will continue to appear. <button type="button" onClick={onRetryHistory}>Retry history</button></p>}
+          {historyError && <p className="history-warning" role="status">Recent delivery history could not be loaded. Live deliveries will continue to appear. <button type="button" disabled={offline} onClick={onRetryHistory}>Retry history</button></p>}
           {historyLoading && balls.length === 0 && <p className="history-loading" role="status">Loading recent delivery history…</p>}
-          <AskMatchPanel key={`${match.id}:${match.currentCycle}`} matchId={match.id} />
-          <ChatPanel matchId={match.id} status={status} syncVersion={syncVersion} session={session} />
+          <AskMatchPanel key={`${match.id}:${match.currentCycle}`} matchId={match.id} offline={offline} />
+          <ChatPanel matchId={match.id} status={status} syncVersion={syncVersion} session={session} offline={offline} />
         </section>
       </div>
     </main>

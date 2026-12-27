@@ -14,6 +14,7 @@ export function PredictionPanel({
   balls = [],
   syncVersion = 0,
   leaderboardUpdate = null,
+  offline = false,
   apiClient = api,
 }) {
   const [session, setSession] = useAuthSession()
@@ -118,6 +119,7 @@ export function PredictionPanel({
 
   async function handleAuth(event) {
     event.preventDefault()
+    if (offline) return
     setAuthBusy(true)
     setAuthError('')
     const form = new FormData(event.currentTarget)
@@ -145,7 +147,7 @@ export function PredictionPanel({
   }
 
   async function submitPrediction() {
-    if (!session?.token || !predictionOpen || !selectedBucket || predictionForTarget || submitBusy) return
+    if (offline || !session?.token || !predictionOpen || !selectedBucket || predictionForTarget || submitBusy) return
     setSubmitBusy(true)
     setSubmitMessage(null)
     try {
@@ -174,6 +176,7 @@ export function PredictionPanel({
         <div><p className="eyebrow">MAKE YOUR CALL</p><h2 id="prediction-panel-heading">Next-over prediction</h2></div>
         {session?.user && <span className="prediction-signed-in">Signed in as {session.user.name}</span>}
       </div>
+      {offline && <p className="prediction-submit-status error" role="status">Predictions, sign-in and leaderboard updates need an internet connection.</p>}
 
       <div className="prediction-panel-grid">
         <section className="prediction-card" aria-labelledby="prediction-entry-heading">
@@ -198,7 +201,7 @@ export function PredictionPanel({
           {predictionForTarget && <p className="prediction-submit-status success" role="status"><Check size={15} aria-hidden="true" /> Your pick: {predictionForTarget.bucket}. {predictionForTarget.status === 'settled' ? `Settled for ${predictionForTarget.points} points.` : 'Submitted and locked.'}</p>}
           {!predictionForTarget && submittedSelection?.key === targetKey && <p className="prediction-submit-status success" role="status"><Check size={15} aria-hidden="true" /> Your pick: {submittedSelection.bucket}. Submitted and locked.</p>}
           {submitMessage?.key === targetKey && current?.status === 'live' && predictionForTarget?.status !== 'settled' && <p className={`prediction-submit-status ${submitMessage.kind}`} role="status">{submitMessage.text}</p>}
-          {session && !predictionForTarget && <button className="prediction-submit-button" type="button" disabled={!predictionOpen || !selectedBucket || submittedSelection?.key === targetKey || submitBusy} onClick={submitPrediction}>
+          {session && !predictionForTarget && <button className="prediction-submit-button" type="button" disabled={offline || !predictionOpen || !selectedBucket || submittedSelection?.key === targetKey || submitBusy} onClick={submitPrediction}>
             {submitBusy ? 'Saving prediction…' : 'Submit prediction'}
           </button>}
           {!session && <p className="prediction-auth-prompt">Sign in with a fan account to submit a pick.</p>}
@@ -214,7 +217,7 @@ export function PredictionPanel({
               {authMode === 'signup' && <label>Name<input name="name" autoComplete="name" maxLength="80" required /></label>}
               <label>Email<input name="email" type="email" autoComplete="email" maxLength="254" required /></label>
               <label>Password<input name="password" type="password" autoComplete={authMode === 'signup' ? 'new-password' : 'current-password'} minLength={authMode === 'signup' ? 8 : 1} maxLength="128" required /></label>
-              <button className="prediction-submit-button" type="submit" disabled={authBusy}>{authBusy ? 'Please wait…' : authMode === 'signup' ? 'Create account' : 'Sign in'}</button>
+              <button className="prediction-submit-button" type="submit" disabled={offline || authBusy}>{authBusy ? 'Please wait…' : authMode === 'signup' ? 'Create account' : 'Sign in'}</button>
             </form>
           </details>}
           {!session && authError && <p className="prediction-submit-status error" role="alert">{authError}</p>}
@@ -224,7 +227,7 @@ export function PredictionPanel({
         <section className="prediction-card leaderboard-card" aria-labelledby="prediction-leaderboard-heading">
           <div className="prediction-card-heading"><h3 id="prediction-leaderboard-heading"><Trophy size={16} aria-hidden="true" /> Leaderboard</h3><span className="prediction-scope">This match</span></div>
           {leaderboard === null && !leaderboardError && <p className="prediction-muted" role="status">Loading rankings…</p>}
-          {leaderboardError && <p className="prediction-inline-error" role="status">{leaderboardError} <button type="button" onClick={() => setRefreshVersion((value) => value + 1)}>Retry</button></p>}
+          {leaderboardError && <p className="prediction-inline-error" role="status">{leaderboardError} <button type="button" disabled={offline} onClick={() => setRefreshVersion((value) => value + 1)}>Retry</button></p>}
           {!leaderboardError && leaderboard?.length === 0 && <p className="prediction-muted">No predictions yet. Be the first fan on the board.</p>}
           {leaderboard?.length > 0 && <ol className="prediction-leaderboard" aria-label="Match prediction leaderboard">
             {leaderboard.map((entry) => <li key={entry.user.id} className={entry.user.id === session?.user?.id ? 'prediction-leaderboard-self' : ''}>
@@ -238,7 +241,7 @@ export function PredictionPanel({
       {session && <section className="prediction-history" aria-labelledby="prediction-history-heading">
         <div className="prediction-card-heading"><h3 id="prediction-history-heading">Your prediction history</h3>{history?.length > 0 && <span className="prediction-scope">{history.length} {history.length === 1 ? 'pick' : 'picks'}</span>}</div>
         {history === null && !historyError && <p className="prediction-muted" role="status">Loading prediction history…</p>}
-        {historyError && <p className="prediction-inline-error" role="status">{historyError} <button type="button" onClick={() => void refreshHistory()}>Retry</button></p>}
+        {historyError && <p className="prediction-inline-error" role="status">{historyError} <button type="button" disabled={offline} onClick={() => void refreshHistory()}>Retry</button></p>}
         {!historyError && history?.length === 0 && <p className="prediction-muted">No predictions yet. Your picks and results will appear here.</p>}
         {history?.length > 0 && <div className="prediction-history-list">
           {history.map((prediction) => <article className="prediction-history-row" key={prediction.id}>

@@ -207,6 +207,16 @@ The [HTTP history route](server/src/routes/matches.js) returns every `seq > sinc
 - [MatchConnection](client/src/lib/matchConnection.js) ignores old sequence numbers and reconnects on gaps. It advances the cursor only after successful application. Backoff includes jitter. Heartbeats remove unresponsive sockets.
 - `leaderboard_update`, `chat_message`, `commentary_update` and `innings_summary` are independent events. Optional `commentarySince` requests bounded text replay. The UI can reload approved chat by publication cursor and rankings through REST. A replayed ball never adds points or increments scores twice in the same client state.
 
+## Offline PWA scorecard
+
+The production build registers the small service worker in [client/public/sw.js](client/public/sw.js) and links [client/public/manifest.webmanifest](client/public/manifest.webmanifest). Installation caches the built HTML, its hashed JavaScript and CSS, icons and manifest. Navigation requests fall back to the cached shell, while `/api/`, `/ws` and requests with an Authorization header are never cached. WebSocket traffic and live API updates therefore remain network-only.
+
+The match session persists only successful public match and scorecard snapshots under `krikbuzz.scorecard.<matchId>` in local storage, with an update timestamp. It does not store balls, credentials, tokens, chat, predictions or moderator data in this cache. On an offline page load, a valid saved snapshot seeds the same match view and shows its last update time. Scorecard rendering does not depend on service-worker interception of API data.
+
+The online/offline browser events pause the live socket while disconnected. Reconnection fetches fresh authoritative snapshots, then reopens the existing ordered socket replay from the last locally processed sequence. Snapshot watermarks prevent replayed deliveries from incrementing the score twice; the replay still fills the recent delivery feed. Network-dependent submissions, authentication and retry controls are disabled offline, with a clear status message.
+
+For manual installation and recovery checks, build and serve the production bundle from `client/` using `npm.cmd run build` and `npm.cmd run preview -- --host 127.0.0.1`. Load `/matches/demo` while online, install from the browser menu, switch the browser network to Offline, refresh and check the saved scorecard and timestamp. Confirm network actions are disabled, restore connectivity and check ordered missed-delivery recovery and score consistency. Service workers require HTTPS or localhost and are registered only in production builds. See [README PWA checks](README.md#pwa-installation-and-offline-recovery).
+
 ## Identity, predictions and chat
 
 **Identity.** [Signup](server/src/routes/auth.js) accepts only email, password and name. It normalizes email, hashes the password with Argon2id and creates a fan. Login returns a one-hour signed JWT and public user fields. [Protected handlers](server/src/middleware/auth.js) verify the bearer token, validate its subject and reload the user before checking roles. The browser shares a session using local storage and change events. A script injection could read the token, so page integrity matters.

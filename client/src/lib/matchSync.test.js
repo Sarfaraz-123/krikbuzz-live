@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { MatchSyncSession } from './matchSync.js'
+import { saveCachedScorecard } from './scorecardCache.js'
 
 function makeMatch(lastSeq = 10, { cycle = 1, number = 2, runs = 10, wickets = 1, legalBalls = 6 } = {}) {
   const india = { id: 1, name: 'India', code: 'IND' }
@@ -137,6 +138,48 @@ async function waitFor(predicate) {
 }
 
 describe('match REST and WebSocket synchronization', () => {
+  it('loads the saved public scorecard offline and replays missed balls after reconnect', async () => {
+    const originalStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+    const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+    const values = new Map()
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: {
+        getItem: (key) => values.get(key) ?? null,
+        setItem: (key, value) => values.set(key, value),
+      },
+    })
+    Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { onLine: false } })
+    try {
+      const cachedAt = '2026-12-27T12:00:00.000Z'
+      saveCachedScorecard(makeMatch(), makeScorecard(), cachedAt)
+      const harness = createHarness({ match: makeMatch(12), scorecard: makeScorecard(12) })
+      harness.session.start()
+      expect(harness.session.getSnapshot()).toMatchObject({
+        status: 'disconnected',
+        match: { lastSeq: 10 },
+        scorecard: { lastSeq: 10 },
+        cacheUpdatedAt: cachedAt,
+      })
+      expect(harness.api.getMatch).not.toHaveBeenCalled()
+
+      Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { onLine: true } })
+      await harness.session.retry()
+      await waitFor(() => harness.connections.length === 1)
+      expect(harness.calls[0]).toBe(10)
+
+      await harness.connections[0].ball(event(11, { totalRuns: 11, legalBalls: 7 }), { isReplay: true })
+      expect(harness.session.getSnapshot().streamCursor).toBe(11)
+      expect(harness.session.getSnapshot().balls.at(-1).seq).toBe(11)
+      harness.session.stop()
+    } finally {
+      if (originalStorage) Object.defineProperty(globalThis, 'localStorage', originalStorage)
+      else delete globalThis.localStorage
+      if (originalNavigator) Object.defineProperty(globalThis, 'navigator', originalNavigator)
+      else delete globalThis.navigator
+    }
+  })
+
   it('applies and deduplicates innings summary events without advancing the ball cursor', async () => {
     const harness = createHarness()
     harness.session.start()

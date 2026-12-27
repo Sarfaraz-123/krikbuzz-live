@@ -11,11 +11,11 @@ const SUGGESTIONS = [
   'Show the bowling figures.',
 ]
 
-export function AskMatchPanel({ matchId, apiClient = api }) {
-  return <MatchQuestion key={matchId} matchId={matchId} apiClient={apiClient} />
+export function AskMatchPanel({ matchId, offline = false, apiClient = api }) {
+  return <MatchQuestion key={matchId} matchId={matchId} offline={offline} apiClient={apiClient} />
 }
 
-function MatchQuestion({ matchId, apiClient }) {
+function MatchQuestion({ matchId, offline, apiClient }) {
   const panel = useRef(null)
   const [question, setQuestion] = useState('')
   const [answer, setAnswer] = useState('')
@@ -38,7 +38,7 @@ function MatchQuestion({ matchId, apiClient }) {
 
   async function ask(value = question) {
     const trimmed = value.trim()
-    if (trimmed.length < 3 || trimmed.length > 300 || submitter.pending || !voice.beforeAsk()) return
+    if (offline || trimmed.length < 3 || trimmed.length > 300 || submitter.pending || !voice.beforeAsk()) return
     setQuestion(trimmed)
     setRequestState('loading')
     setError('')
@@ -100,7 +100,7 @@ function MatchQuestion({ matchId, apiClient }) {
             autoComplete="off"
           />
           <button className="ask-voice-button" type="button" title={micLabel} aria-label={micLabel}
-            aria-describedby="ask-voice-help" disabled={loading || !voice.canListen}
+            aria-describedby="ask-voice-help" disabled={offline || loading || !voice.canListen}
             onClick={() => voice.listening ? voice.stop() : voice.start(question)}>
             {voice.listening ? <Square size={15} fill="currentColor" aria-hidden="true" /> : <Mic size={18} aria-hidden="true" />}
           </button>
@@ -110,7 +110,7 @@ function MatchQuestion({ matchId, apiClient }) {
             Cancel
           </button>
         ) : (
-          <button key="ask" className="ask-action" type="submit" disabled={loading || question.trim().length < 3}>
+          <button key="ask" className="ask-action" type="submit" disabled={offline || loading || question.trim().length < 3}>
             {loading ? 'Checking…' : 'Ask'}
             {!loading && <ArrowRight size={15} aria-hidden="true" />}
           </button>
@@ -128,17 +128,20 @@ function MatchQuestion({ matchId, apiClient }) {
         </span>
       </div>
       <div id="ask-voice-help" className="ask-voice-help">
-        {voice.canListen
+        {offline
+          ? 'Questions and voice search need an internet connection.'
+          : voice.canListen
           ? 'Your browser may process speech online. Review the text before asking.'
           : 'Voice input is unavailable in this browser. Type your question instead.'}
         {voice.canListen && voice.language === 'hi-IN' && ' Try “स्कोर क्या है?” Answers are in English.'}
         {!voice.canSpeak && ' Spoken answers are unavailable in this browser.'}
       </div>
+      {offline && <p className="ask-match-state" role="status">Reconnect to ask a question. Your saved scorecard remains available above.</p>}
       {voice.feedback && <p className="ask-voice-feedback" role="status">{voice.feedback}</p>}
 
       <div className="ask-match-suggestions" role="group" aria-label="Suggested questions">
         {SUGGESTIONS.map((suggestion) => (
-          <button key={suggestion} type="button" disabled={loading || voice.listening} onClick={() => void ask(suggestion)}>
+          <button key={suggestion} type="button" disabled={offline || loading || voice.listening} onClick={() => void ask(suggestion)}>
             {suggestion}
           </button>
         ))}

@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useSyncExternalStore } from 'react'
+import { useEffect, useMemo, useState, useSyncExternalStore } from 'react'
 import { api, createWebSocketUrl } from './api.js'
 import { createMatchSyncSession } from './matchSync.js'
 
 export function useMatchSync(matchId, apiClient = api) {
+  const [isOnline, setIsOnline] = useState(() => globalThis.navigator?.onLine !== false)
   const session = useMemo(() => createMatchSyncSession({
     matchId,
     api: apiClient,
@@ -16,5 +17,23 @@ export function useMatchSync(matchId, apiClient = api) {
     return () => session.stop()
   }, [session])
 
-  return { ...snapshot, session, retry: () => session.retry(), retryHistory: () => session.retryHistory() }
+  useEffect(() => {
+    function onOffline() {
+      setIsOnline(false)
+      session.pause()
+    }
+    function onOnline() {
+      setIsOnline(true)
+      void session.retry()
+    }
+    globalThis.addEventListener?.('offline', onOffline)
+    globalThis.addEventListener?.('online', onOnline)
+    if (globalThis.navigator?.onLine === false) session.pause()
+    return () => {
+      globalThis.removeEventListener?.('offline', onOffline)
+      globalThis.removeEventListener?.('online', onOnline)
+    }
+  }, [session])
+
+  return { ...snapshot, isOnline, session, retry: () => session.retry(), retryHistory: () => session.retryHistory() }
 }

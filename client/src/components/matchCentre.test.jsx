@@ -356,6 +356,18 @@ describe('match-centre presentation', () => {
     expect(render(<MessagePanel kind="error">Try again.</MessagePanel>)).toContain('Try again.')
   })
 
+  it('shows the saved scorecard offline and disables network actions', () => {
+    const html = render(<MemoryRouter><MatchDetailView
+      match={demoMatch} scorecard={demoScorecard} balls={[]} status="disconnected"
+      isOnline={false} cacheUpdatedAt="2026-12-27T12:00:00.000Z"
+    /></MemoryRouter>)
+
+    expect(html).toContain('Offline — Last updated at')
+    expect(html).toContain('Network actions are unavailable until you reconnect.')
+    expect(html).toMatch(/class="ask-action" type="submit" disabled/)
+    expect(html).toMatch(/class="chat-auth-form"[\s\S]*?<button type="submit" disabled/)
+  })
+
   it('shows only the immediate previous result in both panels for ten seconds, independent of live play', () => {
     function panels(age, cycle = 1) {
       const previous = { cycle, status: 'completed', result: 'India won by 17 runs',

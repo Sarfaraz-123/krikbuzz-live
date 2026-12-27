@@ -20,7 +20,7 @@ function connectionLabel(status) {
   return 'Disconnected'
 }
 
-export const ChatPanel = memo(function ChatPanel({ matchId, status = 'disconnected', syncVersion = 0, session: matchSession, apiClient = api }) {
+export const ChatPanel = memo(function ChatPanel({ matchId, status = 'disconnected', syncVersion = 0, session: matchSession, offline = false, apiClient = api }) {
   const [authSession, setAuthSession] = useAuthSession()
   const [messages, setMessages] = useState([])
   const [initialLoading, setInitialLoading] = useState(true)
@@ -153,6 +153,7 @@ export const ChatPanel = memo(function ChatPanel({ matchId, status = 'disconnect
   }, [acceptMessages, matchId, matchSession])
 
   const recoverMissedMessages = useCallback(async () => {
+    if (offline) return
     recoveryRef.current?.abort()
     const controller = new AbortController()
     recoveryRef.current = controller
@@ -174,7 +175,7 @@ export const ChatPanel = memo(function ChatPanel({ matchId, status = 'disconnect
     } catch {
       if (!signal.aborted) setHistoryError('Missed chat messages could not be recovered.')
     }
-  }, [acceptMessages, apiClient, matchId])
+  }, [acceptMessages, apiClient, matchId, offline])
 
   useEffect(() => {
     if (syncVersion <= lastSyncVersionRef.current) return
@@ -183,6 +184,7 @@ export const ChatPanel = memo(function ChatPanel({ matchId, status = 'disconnect
   }, [recoverMissedMessages, syncVersion])
 
   async function loadOlder() {
+    if (offline) return
     const oldestId = latestMessagesRef.current.length && chatPosition(latestMessagesRef.current[0])
     if (!oldestId || olderLoading) return
     setOlderLoading(true)
@@ -201,6 +203,7 @@ export const ChatPanel = memo(function ChatPanel({ matchId, status = 'disconnect
 
   async function submitAuth(event) {
     event.preventDefault()
+    if (offline) return
     setAuthBusy(true)
     setAuthError('')
     const form = new FormData(event.currentTarget)
@@ -227,6 +230,7 @@ export const ChatPanel = memo(function ChatPanel({ matchId, status = 'disconnect
   }
 
   async function loadOlderPending() {
+    if (offline) return
     const beforeId = pendingMessages[0]?.id
     if (!beforeId || moderationLoading || !authSession?.token) return
     setModerationLoading(true)
@@ -244,7 +248,7 @@ export const ChatPanel = memo(function ChatPanel({ matchId, status = 'disconnect
   }
 
   async function moderateMessage(messageId, action) {
-    if (!authSession?.token || authSession.user.role !== 'admin' || moderationBusyId !== null) return
+    if (offline || !authSession?.token || authSession.user.role !== 'admin' || moderationBusyId !== null) return
     setModerationBusyId(messageId)
     setModerationError('')
     setModerationSuccess('')
@@ -273,9 +277,10 @@ export const ChatPanel = memo(function ChatPanel({ matchId, status = 'disconnect
         <span className={`chat-connection chat-${status === 'connected' ? 'live' : 'offline'}`}><span aria-hidden="true" /> {connectionLabel(status)}</span>
       </div>
       {status !== 'connected' && <p className="chat-connection-note" role="status">Live chat is reconnecting. Persisted messages will be recovered automatically.</p>}
+      {offline && <p className="chat-connection-note" role="status">Chat, sign-in and moderation actions are unavailable until you reconnect.</p>}
 
       <div ref={historyRef} className="chat-history" role="log" tabIndex={0} aria-live="polite" aria-label="Match chat messages">
-        {hasOlder && <button className="chat-load-older" type="button" disabled={olderLoading || initialLoading} onClick={loadOlder}>{olderLoading ? 'Loading older messages…' : 'Load older messages'}</button>}
+        {hasOlder && <button className="chat-load-older" type="button" disabled={offline || olderLoading || initialLoading} onClick={loadOlder}>{olderLoading ? 'Loading older messages…' : 'Load older messages'}</button>}
         {initialLoading && messages.length === 0 && <p className="chat-state" role="status">Loading chat…</p>}
         {!initialLoading && !historyError && messages.length === 0 && <p className="chat-state">No messages yet. Start the match conversation.</p>}
         {messages.map((message) => <article className="chat-message" key={message.id}>
@@ -283,25 +288,24 @@ export const ChatPanel = memo(function ChatPanel({ matchId, status = 'disconnect
           <p>{message.text}</p>
         </article>)}
       </div>
-      {historyError && <p className="chat-error" role="status">{historyError} <button type="button" onClick={() => void recoverMissedMessages()}>Retry</button></p>}
-
+      {historyError && <p className="chat-error" role="status">{historyError} <button type="button" disabled={offline} onClick={() => void recoverMissedMessages()}>Retry</button></p>}
       {authSession?.user?.role === 'fan' ? <ChatComposer
         key={`${matchId}:${authSession.user.id}`} matchId={matchId} account={authSession}
-        apiClient={apiClient} acceptMessages={acceptMessages} recover={recoverMissedMessages} expire={expire}
+        apiClient={apiClient} acceptMessages={acceptMessages} recover={recoverMissedMessages} expire={expire} offline={offline}
       /> : authSession?.user?.role === 'admin' ? <section className="chat-moderation" aria-labelledby="chat-moderation-heading">
-        <div className="chat-moderation-heading"><h3 id="chat-moderation-heading">Pending messages</h3><button type="button" onClick={() => setModerationRefresh((value) => value + 1)} disabled={moderationQueueLoading || moderationLoading}>Refresh</button></div>
+        <div className="chat-moderation-heading"><h3 id="chat-moderation-heading">Pending messages</h3><button type="button" onClick={() => setModerationRefresh((value) => value + 1)} disabled={offline || moderationQueueLoading || moderationLoading}>Refresh</button></div>
         {moderationQueueLoading && pendingMessages.length === 0 && <p className="chat-state" role="status">Loading pending messages…</p>}
         {!moderationQueueLoading && !moderationLoading && !moderationError && pendingMessages.length === 0 && <p className="chat-state">No messages are waiting for review.</p>}
         {pendingMessages.map((message) => <article className="chat-pending-message" key={message.id}>
           <div className="chat-message-meta"><strong>{message.user.name}</strong><time dateTime={message.createdAt}>{formatMessageTime(message.createdAt)}</time></div>
           <p>{message.text}</p>
           <div className="chat-moderation-actions">
-            <button type="button" disabled={moderationBusyId !== null} onClick={() => void moderateMessage(message.id, 'approve')}>{moderationBusyId === message.id ? 'Saving…' : 'Approve'}</button>
-            <button type="button" className="chat-reject-button" disabled={moderationBusyId !== null} onClick={() => void moderateMessage(message.id, 'reject')}>{moderationBusyId === message.id ? 'Saving…' : 'Reject'}</button>
+            <button type="button" disabled={offline || moderationBusyId !== null} onClick={() => void moderateMessage(message.id, 'approve')}>{moderationBusyId === message.id ? 'Saving…' : 'Approve'}</button>
+            <button type="button" className="chat-reject-button" disabled={offline || moderationBusyId !== null} onClick={() => void moderateMessage(message.id, 'reject')}>{moderationBusyId === message.id ? 'Saving…' : 'Reject'}</button>
           </div>
         </article>)}
-        {moderationHasOlder && <button className="chat-load-older" type="button" disabled={moderationLoading} onClick={() => void loadOlderPending()}>{moderationLoading ? 'Loading…' : 'Load older pending messages'}</button>}
-        {moderationError && <p className="chat-error" role="alert">{moderationError} <button type="button" onClick={() => setModerationRefresh((value) => value + 1)}>Retry</button></p>}
+        {moderationHasOlder && <button className="chat-load-older" type="button" disabled={offline || moderationLoading} onClick={() => void loadOlderPending()}>{moderationLoading ? 'Loading…' : 'Load older pending messages'}</button>}
+        {moderationError && <p className="chat-error" role="alert">{moderationError} <button type="button" disabled={offline} onClick={() => setModerationRefresh((value) => value + 1)}>Retry</button></p>}
         {moderationSuccess && <p className="chat-success" role="status">{moderationSuccess}</p>}
       </section> : <details className="chat-auth">
         <summary><LockKeyhole size={14} aria-hidden="true" /> Sign in to join the chat</summary>
@@ -313,7 +317,7 @@ export const ChatPanel = memo(function ChatPanel({ matchId, status = 'disconnect
           {authMode === 'signup' && <label>Name<input name="name" autoComplete="name" maxLength="80" required /></label>}
           <label>Email<input name="email" type="email" autoComplete="email" maxLength="254" required /></label>
           <label>Password<input name="password" type="password" autoComplete={authMode === 'signup' ? 'new-password' : 'current-password'} minLength={authMode === 'signup' ? 8 : 1} maxLength="128" required /></label>
-          <button type="submit" disabled={authBusy}>{authBusy ? 'Please wait…' : authMode === 'signup' ? 'Create account' : 'Sign in'}</button>
+          <button type="submit" disabled={offline || authBusy}>{authBusy ? 'Please wait…' : authMode === 'signup' ? 'Create account' : 'Sign in'}</button>
         </form>
       </details>}
       {authError && <p className="chat-error" role="alert">{authError}</p>}

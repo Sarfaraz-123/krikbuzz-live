@@ -10,7 +10,7 @@ function loadIds(key) {
   } catch { return [] }
 }
 
-export function ChatComposer({ account, apiClient, matchId, acceptMessages, recover, expire }) {
+export function ChatComposer({ account, apiClient, matchId, acceptMessages, recover, expire, offline = false }) {
   const storageKey = `krikbuzz.pending.${account.user.id}.${matchId}`
   const [pending, setPending] = useState(() => loadIds(storageKey))
   const [draft, setDraft] = useState('')
@@ -53,7 +53,7 @@ export function ChatComposer({ account, apiClient, matchId, acceptMessages, reco
       if (pending.length) localStorage.setItem(storageKey, JSON.stringify(pending))
       else localStorage.removeItem(storageKey)
     } catch { /* Private browsing may only allow in-memory state. */ }
-    if (!pending.length) return undefined
+    if (!pending.length || offline) return undefined
     const controller = new AbortController()
     const { signal } = controller
     let timer
@@ -83,10 +83,10 @@ export function ChatComposer({ account, apiClient, matchId, acceptMessages, reco
     }
     timer = setTimeout(check, 3000)
     return () => { clearTimeout(timer); controller.abort() }
-  }, [account.token, apiClient, expire, matchId, notify, pending, recover, storageKey])
+  }, [account.token, apiClient, expire, matchId, notify, offline, pending, recover, storageKey])
 
   async function submit(attempt) {
-    if (request.current || blockedUntil > Date.now()) return
+    if (offline || request.current || blockedUntil > Date.now()) return
     const text = attempt?.text ?? draft.trim()
     if (!text) return
     const submitted = attempt ?? (retry?.text === text ? retry : { text, key: crypto.randomUUID() })
@@ -151,15 +151,16 @@ export function ChatComposer({ account, apiClient, matchId, acceptMessages, reco
       <span id="chat-help" className="sr-only">Enter sends. Shift and Enter start a new line.</span>
       <div className="chat-compose-footer">
         <span>{draft.length}/500{pending.length > 0 && ` · ${pending.length} pending`}</span>
-        <button type="submit" disabled={sending || remaining > 0 || !draft.trim()}>
+        <button type="submit" disabled={offline || sending || remaining > 0 || !draft.trim()}>
           <Send size={14} aria-hidden="true" /> {sending ? 'Sending…' : 'Send'}
         </button>
       </div>
     </form>
     {sending && <p className="sr-only" role="status">Sending your message…</p>}
+    {offline && <p className="chat-error" role="status">Reconnect to send or retry chat messages.</p>}
     {remaining > 0 && <p className="chat-error" role="status">Try again in {remaining} {remaining === 1 ? 'second' : 'seconds'}.</p>}
     {retry && <p className="chat-error" role="alert">Message delivery unconfirmed.{' '}
-      <button type="button" disabled={sending || remaining > 0} onClick={() => void submit(retry)}>Retry</button>
+      <button type="button" disabled={offline || sending || remaining > 0} onClick={() => void submit(retry)}>Retry</button>
     </p>}
     {notice && <p className={notice.error ? 'chat-error' : 'chat-success'} role={notice.error ? 'alert' : 'status'}>{notice.text}</p>}
   </>
